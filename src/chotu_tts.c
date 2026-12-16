@@ -727,9 +727,25 @@ static void follow(Model* m, Wav* wav, Player* ply, const char* path, int is_ipa
     }
 }
 
-/* --serve PORT: speak every line a TCP client on 127.0.0.1 sends */
-static void serve(Model* m, Wav* wav, Player* ply, int port, int is_ipa, int chunk, int halo,
-                  int quiet, int64_t* ids)
+/* read one line from a socket; returns its length, or -1 if the peer went away */
+static int read_line(SOCKET c, char* out, size_t cap)
+{
+    size_t n = 0;
+    for (;;) {
+        char ch;
+        if (recv(c, &ch, 1, 0) <= 0) return -1;
+        if (ch == '\n') {
+            while (n && out[n - 1] == '\r') n--;
+            out[n] = 0;
+            return (int)n;
+        }
+        if (n < cap - 1) out[n++] = ch;
+    }
+}
+
+/* bind+listen before the model loads, so a client can connect right away and
+   just waits in the backlog instead of getting ECONNREFUSED */
+static SOCKET listen_local(int port)
 {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) die("WSAStartup failed");
@@ -744,12 +760,25 @@ static void serve(Model* m, Wav* wav, Player* ply, int port, int is_ipa, int chu
     if (listen(ls, 8) == SOCKET_ERROR) die("listen failed");
     fprintf(stderr, "[serve] tcp 127.0.0.1:%d  -- send one sentence per line\n", port);
     fflush(stderr);
+    return ls;
+}
 
+/* --serve PORT: speak every line a TCP client on 127.0.0.1 sends */
+static void serve(SOCKET ls, Model* m, Wav* wav, Player* ply, const char* token, int is_ipa,
+                  int chunk, int halo, int quiet, int64_t* ids)
+{
     Feed fd = {0};
     char in[4096];
     for (;;) {
         SOCKET c = accept(ls, NULL, NULL);
         if (c == INVALID_SOCKET) continue;
+        if (token) {                     /* first line must match, else drop the client */
+            char got[512];
+            if (read_line(c, got, sizeof got) < 0 || strcmp(got, token)) {
+                closesocket(c);
+                continue;
+            }
+        }
         for (;;) {
             int n = recv(c, in, sizeof in, 0);
             if (n <= 0) break;
@@ -815,6 +844,7 @@ int main(int argc, char** argv)
     int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1, play = 0;
     int lines = 0;
     int port = 0;
+    const char* token = NULL;
     const char* follow_path = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -830,6 +860,7 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "-i") || !strcmp(a, "--stdin-lines")) lines = 1;
         else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) follow_path = argv[++i];
         else if (!strcmp(a, "--serve")) port = atoi(argv[++i]);
+        else if (!strcmp(a, "--token")) token = argv[++i];
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
                    "                     [--chunk 32] [--halo 8] [-j threads] [-p] [-q]\n"
@@ -842,6 +873,7 @@ int main(int argc, char** argv)
                    "  -f,--follow FILE  speak every line appended to FILE, forever. Start it once\n"
                    "                   and any agent can talk by appending one line per sentence\n"
                    "  --serve PORT   listen on 127.0.0.1:PORT and speak every line a client sends\n"
+                   "  --token S      with --serve: the first line of each connection must be S\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }
@@ -849,6 +881,8 @@ int main(int argc, char** argv)
     }
     if (chunk < 1 || halo < 0 || chunk + halo > 512) die("bad --chunk/--halo");
     if (port && (port < 1 || port > 65535)) die("bad --serve port");
+    SOCKET ls = port ? listen_local(port) : INVALID_SOCKET;   /* listen while the model loads */
+    if (token) fprintf(stderr, "[serve] first line of each connection must be the token\n");
     if (threads < 1) threads = 1;
 
     char* owned = NULL;
@@ -856,7 +890,6 @@ int main(int argc, char** argv)
         if (!text) text = owned = read_stdin();
         if (!*text) die("empty input");
     }
-
     char voice_path[MAX_PATH * 2];
     snprintf(voice_path, sizeof voice_path, "%s%s.bin", exe_dir(), voice);
 
@@ -882,7 +915,7 @@ int main(int argc, char** argv)
     int n_steps = 0;
     size_t total_samples = 0;
     if (port) {
-        serve(&m, &wav, &ply, port, is_ipa, chunk, halo, quiet, ids);
+        serve(ls, &m, &wav, &ply, token, is_ipa, chunk, halo, quiet, ids);
     } else if (follow_path) {
         follow(&m, &wav, &ply, follow_path, is_ipa, chunk, halo, quiet, ids);
     } else if (lines) {

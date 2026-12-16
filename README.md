@@ -51,6 +51,7 @@ chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
   -i, --stdin-lines  stdin 一行 = 一句，说一句再读下一行（session 不重建）
   -f, --follow FILE  常驻：跟随 FILE，谁往里追加一行就念一行，直到被 kill
       --serve PORT   常驻：监听 127.0.0.1:PORT，收到一行念一行（不落盘、不轮询）
+      --token S      --serve 时每个连接的第一行必须是 S，否则直接断开
 无文本参数时从 stdin 读（方便管道）
 
 `-p` 是真正的边生成边播：模型一出声就往声卡里塞，不等整句。缓冲区是 3 × 100 ms，
@@ -75,6 +76,15 @@ $s.Write($b,0,$b.Length); $s.Flush(); $c.Close()
 
 Python 一行就能发：`socket.create_connection(('127.0.0.1',7788)).sendall(b"hello\n")`。
 只绑回环地址，不对外网开放；每次连接可以发多行，也可以一行一个连接。
+
+- **监听在模型加载之前就打开**（session 建一次约 3 s），所以客户端可以立刻连上排队，
+  不会碰到 `ECONNREFUSED`。第一句话会在模型就绪后才念。
+- **`--token S`**：本机任何进程都能连上它说话，介意就加这个。设了之后每个连接的第一行
+  必须是 S，不匹配的连接直接被关掉，一声不响。
+
+   ```powershell
+   $b = [Text.Encoding]::UTF8.GetBytes("s3cret`nThe build is green.`n")
+   ```
 
 **`-f FILE`（备选）** 适合纯批处理脚本，没有 socket 的地方：
 
