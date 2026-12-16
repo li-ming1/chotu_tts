@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <mmsystem.h>          /* waveOut, for --play */
 #include "onnxruntime_c_api.h"
 
 #define SR          24000          /* config.json: sample_rate */
@@ -323,19 +324,11 @@ static void wav_open(Wav* w, const char* path)
     fwrite(h, 1, sizeof h, w->f);
 }
 
-static void wav_write(Wav* w, const float* pcm, size_t n)
+static void wav_write(Wav* w, const int16_t* s16, size_t n)
 {
     if (!n) return;
-    int16_t* s16 = xmalloc(n * sizeof *s16);
-    for (size_t i = 0; i < n; i++) {
-        float v = pcm[i];
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
-        s16[i] = (int16_t)(v * 32767.0f);
-    }
     fwrite(s16, sizeof *s16, n, w->f);
     w->frames += (uint32_t)n;
-    free(s16);
 }
 
 static void wav_close(Wav* w)
@@ -348,6 +341,97 @@ static void wav_close(Wav* w)
     fseek(w->f, 40, SEEK_SET);
     fwrite(b, 1, 4, w->f);
     fclose(w->f);
+}
+
+/* =============================== player =============================== */
+/* waveOut with PL_BUF rotating buffers.  A full buffer is handed to the driver
+   and we move on; only when we come back around to a buffer that is still
+   playing do we wait for it.  So the model runs ahead by PL_BUF * cap samples
+   (~300 ms) and only stalls if the audio device is the real-time bottleneck. */
+#define PL_BUF 3
+
+typedef struct {
+    HWAVEOUT hwo;
+    WAVEHDR hdr[PL_BUF];
+    int16_t* mem;
+    size_t cap;                     /* samples per buffer */
+    size_t fill;                    /* samples in the buffer being filled */
+    int cur;
+    unsigned char used[PL_BUF];     /* submitted at least once */
+} Player;
+
+static int player_open(Player* p)
+{
+    WAVEFORMATEX wf;
+    memset(p, 0, sizeof *p);
+    memset(&wf, 0, sizeof wf);
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = 1;
+    wf.nSamplesPerSec = SR;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = 2;
+    wf.nAvgBytesPerSec = SR * 2;
+    if (waveOutOpen(&p->hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        p->hwo = NULL;
+        return 0;
+    }
+    p->cap = SR / 10;               /* 100 ms */
+    p->mem = xmalloc(p->cap * PL_BUF * sizeof *p->mem);
+    for (int i = 0; i < PL_BUF; i++) {
+        p->hdr[i].lpData = (LPSTR)(p->mem + (size_t)i * p->cap);
+        p->hdr[i].dwBufferLength = (DWORD)(p->cap * 2);
+    }
+    return 1;
+}
+
+static void player_flush(Player* p)
+{
+    WAVEHDR* h;
+    if (!p->fill) return;
+    h = &p->hdr[p->cur];
+    h->dwFlags = 0;
+    h->dwBufferLength = (DWORD)(p->fill * 2);
+    if (waveOutPrepareHeader(p->hwo, h, sizeof *h) == MMSYSERR_NOERROR &&
+        waveOutWrite(p->hwo, h, sizeof *h) == MMSYSERR_NOERROR)
+        p->used[p->cur] = 1;
+    p->fill = 0;
+    p->cur = (p->cur + 1) % PL_BUF;
+
+    h = &p->hdr[p->cur];
+    if (p->used[p->cur]) {
+        while (!(h->dwFlags & WHDR_DONE)) Sleep(1);
+        waveOutUnprepareHeader(p->hwo, h, sizeof *h);
+        p->used[p->cur] = 0;
+    }
+}
+
+static void player_write(Player* p, const int16_t* s, size_t n)
+{
+    while (n) {
+        size_t room = p->cap - p->fill;
+        size_t take = n < room ? n : room;
+        memcpy(p->mem + (size_t)p->cur * p->cap + p->fill, s, take * sizeof *s);
+        p->fill += take;
+        s += take;
+        n -= take;
+        if (p->fill == p->cap) player_flush(p);
+    }
+}
+
+static void player_close(Player* p)
+{
+    if (!p->hwo) return;
+    player_flush(p);                /* the tail, possibly shorter than cap */
+    for (int i = 0; i < PL_BUF; i++) {
+        if (!p->used[i]) continue;
+        while (!(p->hdr[i].dwFlags & WHDR_DONE)) Sleep(1);
+        waveOutUnprepareHeader(p->hwo, &p->hdr[i], sizeof(WAVEHDR));
+        p->used[i] = 0;
+    }
+    waveOutClose(p->hwo);
+    p->hwo = NULL;
+    free(p->mem);
+    p->mem = NULL;
 }
 
 /* ============================== model ============================== */
@@ -472,7 +556,7 @@ static void model_set_voice(Model* m, const char* path)
 }
 
 /* audio for `commit` phonemes; `halo` extra phonemes give the model right context */
-static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* wav,
+static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* wav, Player* play,
                        long* frames_out)
 {
     Slot* ph = &m->in[0];
@@ -502,7 +586,17 @@ static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* 
     ort->ReleaseTensorTypeAndShapeInfo(info);
     float* pcm = NULL;
     OK(ort->GetTensorMutableData(outs[0], (void**)&pcm));
-    wav_write(wav, pcm, n);
+    /* one float->int16 pass, then every sink sees the same samples */
+    int16_t* s16 = xmalloc(n * sizeof *s16);
+    for (size_t i = 0; i < n; i++) {
+        float v = pcm[i];
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        s16[i] = (int16_t)(v * 32767.0f);
+    }
+    if (wav) wav_write(wav, s16, n);
+    if (play) player_write(play, s16, n);
+    free(s16);
     *frames_out = (long)(n / HOP);
 
     /* new_* (outputs 1..10) -> the matching state input buffers */
@@ -576,7 +670,7 @@ int main(int argc, char** argv)
     const char* text = NULL;
     const char* out = "out.wav";
     const char* voice = "af_heart";
-    int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1;
+    int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1, play = 0;
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -585,12 +679,14 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "--ipa")) is_ipa = 1;
         else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
         else if (!strcmp(a, "-j") || !strcmp(a, "--threads")) threads = atoi(argv[++i]);
+        else if (!strcmp(a, "-p") || !strcmp(a, "--play")) play = 1;
         else if (!strcmp(a, "--chunk")) chunk = atoi(argv[++i]);
         else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
-                   "                     [--chunk 32] [--halo 8] [-j threads] [-q]\n"
+                   "                     [--chunk 32] [--halo 8] [-j threads] [-p] [-q]\n"
                    "  --ipa    treat the argument as IPA (skips espeak-ng)\n"
+                   "  -p,--play  play it as it is generated (waveOut), as well as writing -o\n"
                    "  --chunk  phonemes committed per model call (default 32, config says 8)\n"
                    "  --halo   lookahead phonemes of context per call (default 8, must be > 0)\n"
                    "no text argument: text is read from stdin\n");
@@ -623,6 +719,13 @@ int main(int argc, char** argv)
     Wav wav;
     wav_open(&wav, out);
 
+    Player ply;
+    memset(&ply, 0, sizeof ply);
+    if (play && !player_open(&ply)) {
+        fprintf(stderr, "chotu_tts: no audio output device, --play ignored\n");
+        play = 0;
+    }
+
     double t0 = now_s(), c0 = proc_cpu_s();
     int n_steps = 0;
     size_t total_samples = 0;
@@ -631,7 +734,7 @@ int main(int argc, char** argv)
         int body = n_ids - i < chunk + halo ? n_ids - i : chunk + halo;
         long frames = 0;
         double ts = now_s();
-        model_step(&m, ids + i, commit, body - commit, &wav, &frames);
+        model_step(&m, ids + i, commit, body - commit, &wav, ply.hwo ? &ply : NULL, &frames);
         if (!quiet)
             fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames  %6.2f ms\n", n_steps,
                     commit, body - commit, frames, (now_s() - ts) * 1000.0);
@@ -648,6 +751,7 @@ int main(int argc, char** argv)
     fprintf(stderr,
             "[done] %s  %d steps  %.2fs audio  %.1fms cpu / %.1fms wall  RTF %.4f  speed %.0fx\n",
             out, n_steps, sec, cpu * 1000.0, wall * 1000.0, cpu / sec, sec / cpu);
+    player_close(&ply);                /* let the tail finish instead of cutting it */
     free(owned);
     free(ids);
     if (!is_ipa) free(ipa);

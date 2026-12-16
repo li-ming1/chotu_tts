@@ -3,8 +3,8 @@ rem Build chotu_tts.exe from the single translation unit src\chotu_tts.c.
 rem
 rem No import libraries are needed: onnxruntime.dll and espeak-ng.dll are
 rem resolved at runtime with LoadLibraryA + GetProcAddress, so only the
-rem headers in include\ have to be present. shell32.lib is the one exception
-rem under MSVC (CommandLineToArgvW, used to get UTF-8 argv).
+rem headers in include\ have to be present. shell32.lib (CommandLineToArgvW, used
+rem to get UTF-8 argv) and winmm.lib (waveOut, used by --play) are the exceptions.
 rem
 rem Toolchain: gcc if it is on PATH, else MSVC (cl on PATH, %VCVARS%, or a
 rem vcvars64.bat found under C/D/E:\Program Files).  Both give the same exe.
@@ -37,12 +37,12 @@ exit /b 1
 :gcc
 rem The "_Check_return_ redefined" warnings come from onnxruntime_c_api.h
 rem redefining SAL macros that mingw's sal.h already defines. Harmless.
-gcc -O2 -std=c11 -Wall -Wextra -static -Iinclude -o chotu_tts.exe src\chotu_tts.c
+gcc -O2 -std=c11 -Wall -Wextra -static -Iinclude -o chotu_tts.exe src\chotu_tts.c -lwinmm
 goto :check
 
 :msvc
 cl /nologo /std:c11 /O2 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
-   src\chotu_tts.c /link /OUT:chotu_tts.exe shell32.lib
+   src\chotu_tts.c /link /OUT:chotu_tts.exe shell32.lib winmm.lib
 del /q *.obj 2>nul
 goto :check
 

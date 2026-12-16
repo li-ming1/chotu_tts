@@ -37,16 +37,21 @@ chotu_tts.exe "Hello world, this is Chotu TTS." -o hello.wav
 
 ```
 chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
-                          [--chunk 32] [--halo 8] [-j threads] [-q]
+                          [--chunk 32] [--halo 8] [-j threads] [-p] [-q]
 
   -o, --out      输出 WAV（默认 out.wav，24 kHz / 16 bit / 单声道）
   -v, --voice    音色名，读同目录下的 <name>.bin（默认 af_heart）
       --ipa      参数当 IPA 直接合成，跳过 espeak-ng
       --chunk    每次提交的音素数（默认 32；模型自带默认值是 8，见「性能」）
       --halo     每次附带的前瞻音素数（默认 8，见下面「流式协议」）
+  -p, --play     边生成边播放（waveOut），同时照常写 -o 指定的 WAV
   -j, --threads  onnxruntime 线程数（默认 1；模型很小，多线程基本没用）
   -q, --quiet    只输出最终一行统计
 无文本参数时从 stdin 读（方便管道）
+
+`-p` 是真正的边生成边播：模型一出声就往声卡里塞，不等整句。缓冲区是 3 × 100 ms，
+所以首音延迟 ≈ 模型出第一块的时间 + 100 ms。实测 2.10 s 的句子，`cpu` 仍是 31 ms（模型
+没变慢），`wall` 变成 2.1 s（被声卡拖成实时）——这就是它应该有的样子。
 ```
 
 ## 流式协议（读 ONNX 图 + `config.json` 反推出来的）
@@ -152,11 +157,11 @@ node 级 profiler（`int8_mm`，30 s 音频）拆出来：
   `bm_lewis`（男声英音）。`-v` 选，比如 `-v bf_emma`。同名 `.bin` 放在 exe 旁边即可，
   要加新音色就从 HF 仓库的 `voices/` 目录拿。
 - 不做文本规整（数字、缩写、标点靠 espeak-ng 自己处理）。
-- 没有实时播放，只写 WAV。要边合成边播，把 `wav_write()` 换成 waveOut/WasAPI 即可，
-  状态机不用动。
+- 播放走 WinMM `waveOut`（系统自带，不引入依赖），不支持选设备，也不能在播放中打断。
+  要支持选设备/低延迟就换成 WASAPI，sink 接口不用动。
 - gcc（mingw ucrt64）和 MSVC 19.51 都实测通过，两个 exe 的输出逐字节相同（73500 samples
-  完全一致）。gcc `-static` 155 KB、MSVC `/MT` 173 KB，导入表都只有 kernel32 + shell32。
-  32 位没测。
+  完全一致）。两个都是 ~175 KB，除 kernel32 外只引用 shell32 + winmm（MSVC `/MT` 连 CRT
+  也静态链；gcc `-static` 仍然走 Win10+ 自带的 UCRT `api-ms-win-crt-*`）。32 位没测。
 
 ## 验证
 
