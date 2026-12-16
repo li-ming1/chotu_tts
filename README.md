@@ -30,7 +30,7 @@ chotu_tts.exe "Hello world, this is Chotu TTS." -o hello.wav
 | `onnxruntime_c_api.h` 等 3 个头文件 | 编译时 | 与 DLL 同版本即可（ABI 向后兼容） |
 | `chotu_tts_v0_3_int8_mm.onnx` | 是 | 也支持 `int8_all` / `fp32`，按此顺序自动挑选 |
 | `vocab.json` | 是 | 114 个音素 → id 的映射 |
-| `af_heart.bin` | 是 | 音色向量，224 × float32 = 896 B |
+| `<voice>.bin` | 是 | 音色向量，224 × float32 = 896 B，共 8 个（见下表） |
 | `espeak-ng.dll` + `espeak-ng-data\` | 仅纯文本输入 | 做英文 G2P；用 `--ipa` 可省掉 |
 
 ## 命令行
@@ -140,9 +140,10 @@ node 级 profiler（`int8_mm`，30 s 音频）拆出来：
 
 - **只支持英文**。模型训练数据是英文，`vocab.json` 虽然收了 IPA 全集，但中文走
   espeak 出来的音素不在训练分布内，效果不会好。中文场景请用 MOSS-TTS-Nano。
-- 只带了 `af_heart` 一个音色文件。config 里另有 `af_bella / af_nicole / am_adam /
-  am_fenrir / am_michael / bf_emma / bm_lewis`，从 HF 仓库的 `voices/` 目录下拿
-  对应的 `.bin` 放进来，`-v am_fenrir` 就能换。
+- 音色共 8 个，都已入库（每个 896 B）：`af_heart / af_bella / af_nicole`（女声美音）、
+  `am_adam / am_fenrir / am_michael`（男声美音）、`bf_emma`（女声英音）、
+  `bm_lewis`（男声英音）。`-v` 选，比如 `-v bf_emma`。同名 `.bin` 放在 exe 旁边即可，
+  要加新音色就从 HF 仓库的 `voices/` 目录拿。
 - 不做文本规整（数字、缩写、标点靠 espeak-ng 自己处理）。
 - 没有实时播放，只写 WAV。要边合成边播，把 `wav_write()` 换成 waveOut/WasAPI 即可，
   状态机不用动。
@@ -176,5 +177,5 @@ CPU 时间，用来确认上面那些取值不是拍脑袋。
 | `tools/probe.py` | 协议探针（chunk/halo 扫描、状态观察） |
 | `hello.wav` | 示例输出（不入库） |
 
-仓库里提交的只有源码 + `vocab.json` / `config.json` / `af_heart.bin`（都是几百字节到几 KB）。
+仓库里提交的只有源码 + `vocab.json` / `config.json` / 8 个 `*.bin` 音色（加起来不到 15 KB）。
 16 MB 的 `onnxruntime.dll`、`.onnx` 权重、`espeak-ng*` 都在 `.gitignore` 里，按下文自取。

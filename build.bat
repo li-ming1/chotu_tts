@@ -50,7 +50,7 @@ goto :check
 if errorlevel 1 exit /b 1
 echo.
 echo built: chotu_tts.exe   (needs, next to it:)
-echo   onnxruntime.dll  chotu_tts_v0_3_int8_mm.onnx  vocab.json  af_heart.bin
+echo   onnxruntime.dll  chotu_tts_v0_3_int8_mm.onnx  vocab.json  af_heart.bin (+7 more voices)
 echo   espeak-ng.dll  espeak-ng-data\        (only for plain text, not --ipa)
 echo run  : chotu_tts.exe "hello world" -o hello.wav
 exit /b 0
