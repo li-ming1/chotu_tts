@@ -8,7 +8,7 @@
 文本 --espeak-ng--> IPA --vocab.json--> 音素 id --onnxruntime--> 24 kHz 音频 --> WAV
 ```
 
-单核 CPU、`int8_mm` 模型实测 **RTF ≈ 0.009（约 110 倍实时）**，首包 10 ms 级。
+单核 CPU、`int8_mm` 模型实测 **RTF ≈ 0.033（约 30 倍实时）**——6.15 s 音频 203 ms CPU。
 性能怎么来的、试过什么没用，都记在下面「性能」一节。
 
 ## 快速开始
@@ -220,18 +220,26 @@ The G2P 一侧曾经是隐藏的大头：`espeak_Initialize`（重读 0.8 MB 词
 峰值都是 62% FS 不削波，RMS 一致（0.080）。另外模型卡里的 JS 实现本身就是
 `commit 4 → 64` 逐步拉满，大 commit 就是它的稳态工作区。
 
-启动成本是另一笔账：进程从起跑到能出声约 **1.1 s**，而合成本身只要 45 ms——其余几乎全是
-onnxruntime 建 session（`ENABLE_ALL` 要对这张 1070 节点的量化图做融合）。试过用
-`session.optimized_model_filepath` 把优化后的图缓存下来，ORT 1.31 在这张图上根本不写那个
-文件；`BASIC` / `DISABLE_ALL` 建 session 反而更慢（约 2.1 s / 1.9 s）。所以这是硬成本，
-除非把程序做成常驻服务。
+启动成本是另一笔账：进程从起跑到能出声约 **3.2 s**，而合成本身只要 51 ms——其中 2.9–3.5 s
+全是 onnxruntime `CreateSession`（1.2 MB / 1590 节点的量化图），`ort_load` 只占 190 ms、
+vocab <1 ms。`ENABLE_ALL` 已经是三者里最快的（`BASIC` / `DISABLE_ALL` 各慢约 1.5 s）。
+想绕开它的三条路都试过，收效 ≤11%：
+
+| 想省掉 CreateSession | 结果 |
+| --- | --- |
+| `session.optimized_model_filepath` 缓存优化后的图 | 会写（1.39 MB），重载仍 3.2 s（1590 → 1289 节点） |
+| `.ort` flatbuffer（跳过 protobuf 解析） | 3.08 s，快 11% |
+| `.ort` + 预跑运行时优化 | 5.11 s，更慢 |
+
+对照实验说明这笔钱跟着**节点数**走：现场造一个 201 节点的小模型只要 51 ms，1590 节点的真实
+模型要 3.4 s。所以它是「这张图 + 这台机器」的硬成本，本侧改不了——答案就是常驻模式
+（`--serve`），启动只付这一次。
 
 试过、但在这台机器上没用的：
 
 | 尝试 | 结果 |
 | --- | --- |
 | `-j 1/2/4/8` | 245 / 254 / 236 / 279 ms，无收益（图是串行依赖，必须单线程） |
-| `ORT_ENABLE_BASIC` / `ORT_DISABLE_ALL` | 与默认 `ENABLE_ALL` 在噪声内 |
 | `DisableCpuMemArena()` | 反而更差（344 ms 起） |
 | `int8_all` / `fp32` 权重 | min 297 / 313 ms，三者互相在噪声内，`int8_mm` 最小 |
 | IoBinding + 预分配输出 | 没做：状态 memcpy + 输出分配实测 < 1%（节点时间已占总时间 95%） |
