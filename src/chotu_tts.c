@@ -620,6 +620,41 @@ static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* 
 }
 
 /* ================================ main ================================ */
+/* back to the initial condition model_open leaves the state tensors at */
+static void model_reset(Model* m)
+{
+    for (size_t i = 0; i < m->n_in - 3; i++)
+        memset(m->st[i].data, 0, m->st[i].count * m->st[i].elem_size);
+}
+
+/* speak one utterance; returns samples written, sets *steps_out to model calls */
+static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa, int chunk,
+                  int halo, int quiet, int64_t* ids, int* steps_out)
+{
+    size_t samples = 0;
+    int steps = 0;
+    char* ipa = is_ipa ? (char*)text : text_to_ipa(text);
+    int n = ipa_to_ids(ipa, ids, MAX_PHON);
+    if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n);
+    if (!n) fprintf(stderr, "chotu_tts: no phonemes in \"%s\"\n", text);
+    for (int i = 0; i < n;) {
+        int commit = n - i < chunk ? n - i : chunk;
+        int body = n - i < chunk + halo ? n - i : chunk + halo;
+        long frames = 0;
+        double ts = now_s();
+        model_step(m, ids + i, commit, body - commit, wav, ply && ply->hwo ? ply : NULL, &frames);
+        if (!quiet)
+            fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames  %6.2f ms\n", steps,
+                    commit, body - commit, frames, (now_s() - ts) * 1000.0);
+        samples += (size_t)frames * HOP;
+        i += commit;
+        steps++;
+    }
+    if (!is_ipa) free(ipa);
+    if (steps_out) *steps_out = steps;
+    return samples;
+}
+
 static char* read_stdin(void)
 {
     size_t cap = 4096, n = 0;
@@ -671,6 +706,7 @@ int main(int argc, char** argv)
     const char* out = "out.wav";
     const char* voice = "af_heart";
     int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1, play = 0;
+    int lines = 0;
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -682,6 +718,7 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "-p") || !strcmp(a, "--play")) play = 1;
         else if (!strcmp(a, "--chunk")) chunk = atoi(argv[++i]);
         else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
+        else if (!strcmp(a, "-i") || !strcmp(a, "--stdin-lines")) lines = 1;
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
                    "                     [--chunk 32] [--halo 8] [-j threads] [-p] [-q]\n"
@@ -689,6 +726,8 @@ int main(int argc, char** argv)
                    "  -p,--play  play it as it is generated (waveOut), as well as writing -o\n"
                    "  --chunk  phonemes committed per model call (default 32, config says 8)\n"
                    "  --halo   lookahead phonemes of context per call (default 8, must be > 0)\n"
+                   "  -i,--stdin-lines  speak one utterance per stdin line, keeping the session\n"
+                   "                   warm: text can be piped in and is spoken as it arrives\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }
@@ -698,18 +737,16 @@ int main(int argc, char** argv)
     if (threads < 1) threads = 1;
 
     char* owned = NULL;
-    if (!text) text = owned = read_stdin();
-    if (!*text) die("empty input");
+    if (!lines) {
+        if (!text) text = owned = read_stdin();
+        if (!*text) die("empty input");
+    }
 
     char voice_path[MAX_PATH * 2];
     snprintf(voice_path, sizeof voice_path, "%s%s.bin", exe_dir(), voice);
 
-    char* ipa = is_ipa ? (char*)text : text_to_ipa(text);
     vocab_load(beside_exe("vocab.json"));
     int64_t* ids = xmalloc(MAX_PHON * sizeof *ids);
-    int n_ids = ipa_to_ids(ipa, ids, MAX_PHON);
-    if (!n_ids) die("no phonemes recognised");
-    if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n_ids);
 
     Model m;
     memset(&m, 0, sizeof m);
@@ -729,18 +766,29 @@ int main(int argc, char** argv)
     double t0 = now_s(), c0 = proc_cpu_s();
     int n_steps = 0;
     size_t total_samples = 0;
-    for (int i = 0; i < n_ids;) {
-        int commit = n_ids - i < chunk ? n_ids - i : chunk;
-        int body = n_ids - i < chunk + halo ? n_ids - i : chunk + halo;
-        long frames = 0;
-        double ts = now_s();
-        model_step(&m, ids + i, commit, body - commit, &wav, ply.hwo ? &ply : NULL, &frames);
-        if (!quiet)
-            fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames  %6.2f ms\n", n_steps,
-                    commit, body - commit, frames, (now_s() - ts) * 1000.0);
-        total_samples += (size_t)frames * HOP;
-        i += commit;
-        n_steps++;
+    if (lines) {
+        char buf[16384];
+        int ln = 0;
+        while (fgets(buf, sizeof buf, stdin)) {
+            size_t len = strlen(buf);
+            while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
+            if (!len) continue;
+            ln++;
+            model_reset(&m);            /* each line is its own utterance */
+            double lt = now_s();
+            int st = 0;
+            size_t sm = say(&m, &wav, &ply, buf, is_ipa, chunk, halo, quiet, ids, &st);
+            total_samples += sm;
+            n_steps += st;
+            if (!quiet)
+                fprintf(stderr, "[utt %d] %.2fs audio  %.0f ms\n", ln, sm / (double)SR,
+                        (now_s() - lt) * 1000.0);
+            fflush(stderr);
+        }
+    } else {
+        int st = 0;
+        total_samples = say(&m, &wav, &ply, text, is_ipa, chunk, halo, quiet, ids, &st);
+        n_steps = st;
     }
     double wall = now_s() - t0;
     double cpu = proc_cpu_s() - c0;
@@ -754,6 +802,5 @@ int main(int argc, char** argv)
     player_close(&ply);                /* let the tail finish instead of cutting it */
     free(owned);
     free(ids);
-    if (!is_ipa) free(ipa);
     return 0;
 }
