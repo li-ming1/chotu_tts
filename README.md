@@ -123,6 +123,12 @@ node 级 profiler（`int8_mm`，30 s 音频）拆出来：
 峰值都是 62% FS 不削波，RMS 一致（0.080）。另外模型卡里的 JS 实现本身就是
 `commit 4 → 64` 逐步拉满，大 commit 就是它的稳态工作区。
 
+启动成本是另一笔账：进程从起跑到能出声约 **1.1 s**，而合成本身只要 45 ms——其余几乎全是
+onnxruntime 建 session（`ENABLE_ALL` 要对这张 1070 节点的量化图做融合）。试过用
+`session.optimized_model_filepath` 把优化后的图缓存下来，ORT 1.31 在这张图上根本不写那个
+文件；`BASIC` / `DISABLE_ALL` 建 session 反而更慢（约 2.1 s / 1.9 s）。所以这是硬成本，
+除非把程序做成常驻服务。
+
 试过、但在这台机器上没用的：
 
 | 尝试 | 结果 |
