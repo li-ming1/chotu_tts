@@ -38,7 +38,7 @@ chotu_tts.exe "Hello world, this is Chotu TTS." -o hello.wav
 ```
 chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
                           [--chunk 32] [--halo 8] [-j threads] [-p] [-q]
-                          [-i | -f FILE]
+                          [-i | -f FILE | --serve PORT]
 
   -o, --out      输出 WAV（默认 out.wav，24 kHz / 16 bit / 单声道）
   -v, --voice    音色名，读同目录下的 <name>.bin（默认 af_heart）
@@ -50,6 +50,7 @@ chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
   -q, --quiet    只输出最终一行统计
   -i, --stdin-lines  stdin 一行 = 一句，说一句再读下一行（session 不重建）
   -f, --follow FILE  常驻：跟随 FILE，谁往里追加一行就念一行，直到被 kill
+      --serve PORT   常驻：监听 127.0.0.1:PORT，收到一行念一行（不落盘、不轮询）
 无文本参数时从 stdin 读（方便管道）
 
 `-p` 是真正的边生成边播：模型一出声就往声卡里塞，不等整句。缓冲区是 3 × 100 ms，
@@ -58,19 +59,36 @@ chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
 
 ## 给 agent 用：常驻口
 
-`-i` 和 `-f` 解决同一件事——一次调用只吭一声，进程一死就没了，agent 握不住它。
+一次调用只吭一声，进程一死就没了，agent 握不住它。所以有两种常驻形态，模型只加载一次：
+
+**`--serve PORT`（推荐）** 监听 127.0.0.1，一行一句，阻塞读、不落盘、不轮询：
 
 ```bat
-REM 启一次，之后不用再建 session
-start /b chotu_tts.exe --follow talk.txt -p
-REM 任何进程（agent 的每个 tool call 都算）想说什么就往里追加一行
-echo The build is green.>> talk.txt
-echo Two tests are still red.>> talk.txt
+start /b chotu_tts.exe --serve 7788 -p
 ```
 
-追加是瞬时的，不用等音频播完；念的事由那个常驻进程负责。所以 agent 可以一句一句往外
-丢，中间不会出现「进程重建 + 重新加载模型」的间隙。`--ipa` 模式下这个文件也可以直接写
-IPA。每念完一句会把 WAV 头补好，所以 kill 掉也不会留下坏文件。
+```powershell
+$c = New-Object Net.Sockets.TcpClient('127.0.0.1',7788); $s = $c.GetStream()
+$b = [Text.Encoding]::UTF8.GetBytes("The build is green.`n")
+$s.Write($b,0,$b.Length); $s.Flush(); $c.Close()
+```
+
+Python 一行就能发：`socket.create_connection(('127.0.0.1',7788)).sendall(b"hello\n")`。
+只绑回环地址，不对外网开放；每次连接可以发多行，也可以一行一个连接。
+
+**`-f FILE`（备选）** 适合纯批处理脚本，没有 socket 的地方：
+
+```bat
+start /b chotu_tts.exe --follow talk.txt -p
+echo The build is green.>> talk.txt
+```
+
+两者都是：发送瞬时返回、不用等音频播完；念的事由常驻进程负责，所以句间不会出现
+「进程重建 + 重新加载模型」的间隙。每念完一句会把 WAV 头补好，kill 掉也不留坏文件。
+`--ipa` 模式下直接发 IPA。
+
+**只收英文**：输入里出现 CJK/假名/韩文/emoji（U+0800 以上）会被直接跳过并打一行提示，
+不会念成噪音。这条是写死的，模型本来就是英文的。
 ```
 
 ## 流式协议（读 ONNX 图 + `config.json` 反推出来的）
@@ -175,8 +193,8 @@ onnxruntime 建 session（`ENABLE_ALL` 要对这张 1070 节点的量化图做�
 
 ## 已知限制
 
-- **只支持英文**。模型训练数据是英文，`vocab.json` 虽然收了 IPA 全集，但中文走
-  espeak 出来的音素不在训练分布内，效果不会好。中文场景请用 MOSS-TTS-Nano。
+- **只支持英文**，且这一条在代码里写死了：输入含 U+0800 以上字符（CJK/假名/韩文/emoji）
+  会整句跳过并打提示，不会念成噪音。模型训练数据是英文，中文场景请用 MOSS-TTS-Nano。
 - 音色共 8 个，都已入库（每个 896 B）：`af_heart / af_bella / af_nicole`（女声美音）、
   `am_adam / am_fenrir / am_michael`（男声美音）、`bf_emma`（女声英音）、
   `bm_lewis`（男声英音）。`-v` 选，比如 `-v bf_emma`。同名 `.bin` 放在 exe 旁边即可，

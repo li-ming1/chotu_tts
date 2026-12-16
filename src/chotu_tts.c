@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <winsock2.h>          /* must precede windows.h */
 #include <windows.h>
 #include <shellapi.h>
 #include <mmsystem.h>          /* waveOut, for --play */
@@ -634,13 +635,27 @@ static void model_reset(Model* m)
         memset(m->st[i].data, 0, m->st[i].count * m->st[i].elem_size);
 }
 
+/* the model is English-only: refuse CJK instead of speaking nonsense */
+static int is_english(const char* s)
+{
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++)
+        if (*p >= 0xE0) return 0;          /* U+0800+: CJK, kana, hangul, emoji */
+    return 1;
+}
+
 /* speak one utterance; returns samples written, sets *steps_out to model calls */
 static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa, int chunk,
                   int halo, int quiet, int64_t* ids, int* steps_out)
 {
     size_t samples = 0;
     int steps = 0;
-    char* ipa = is_ipa ? (char*)text : text_to_ipa(text);
+    char* ipa;
+    if (!is_english(text)) {
+        fprintf(stderr, "chotu_tts: English only, skipped: %s\n", text);
+        if (steps_out) *steps_out = 0;
+        return 0;
+    }
+    ipa = is_ipa ? (char*)text : text_to_ipa(text);
     int n = ipa_to_ids(ipa, ids, MAX_PHON);
     if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n);
     if (!n) fprintf(stderr, "chotu_tts: no phonemes in \"%s\"\n", text);
@@ -662,17 +677,45 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
     return samples;
 }
 
-/* tail FILE and speak every complete line appended to it; runs until killed */
+/* a line-oriented feed: every complete line becomes one utterance */
+typedef struct {
+    char buf[16384];
+    size_t n;
+    int utt;
+} Feed;
+
+static void feed_byte(Feed* f, int c, Model* m, Wav* wav, Player* ply, int is_ipa, int chunk,
+                      int halo, int quiet, int64_t* ids)
+{
+    if (c != '\n') {
+        if (f->n < sizeof f->buf - 1) f->buf[f->n++] = (char)c;
+        return;
+    }
+    while (f->n && f->buf[f->n - 1] == '\r') f->n--;
+    f->buf[f->n] = 0;
+    if (!f->n) return;
+    f->utt++;
+    model_reset(m);
+    double lt = now_s();
+    int st = 0;
+    size_t sm = say(m, wav, ply, f->buf, is_ipa, chunk, halo, quiet, ids, &st);
+    if (!quiet)
+        fprintf(stderr, "[utt %d] %s   %.2fs audio  %.0f ms\n", f->utt, f->buf, sm / (double)SR,
+                (now_s() - lt) * 1000.0);
+    fflush(stderr);
+    wav_patch(wav);                  /* so a killed daemon still leaves a playable file */
+    f->n = 0;
+}
+
+/* -f: tail FILE, speaking every line appended to it; runs until killed */
 static void follow(Model* m, Wav* wav, Player* ply, const char* path, int is_ipa, int chunk,
-                   int halo, int quiet, int64_t* ids, size_t* samples, int* steps)
+                   int halo, int quiet, int64_t* ids)
 {
     FILE* f = fopen(path, "rb");
     if (!f) f = fopen(path, "ab");          /* create it if missing */
     if (!f) die("cannot open --follow file");
 
-    char line[16384];
-    size_t n = 0;
-    int utt = 0;
+    Feed fd = {0};
     for (;;) {
         int c = fgetc(f);
         if (c == EOF) {                      /* EOF is sticky on regular files */
@@ -680,26 +723,42 @@ static void follow(Model* m, Wav* wav, Player* ply, const char* path, int is_ipa
             Sleep(30);
             continue;
         }
-        if (c != '\n') {
-            if (n < sizeof line - 1) line[n++] = (char)c;
-            continue;
+        feed_byte(&fd, c, m, wav, ply, is_ipa, chunk, halo, quiet, ids);
+    }
+}
+
+/* --serve PORT: speak every line a TCP client on 127.0.0.1 sends */
+static void serve(Model* m, Wav* wav, Player* ply, int port, int is_ipa, int chunk, int halo,
+                  int quiet, int64_t* ids)
+{
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) die("WSAStartup failed");
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls == INVALID_SOCKET) die("socket() failed");
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);      /* loopback only, not exposed */
+    a.sin_port = htons((unsigned short)port);
+    if (bind(ls, (struct sockaddr*)&a, sizeof a) == SOCKET_ERROR) die("bind failed (port busy?)");
+    if (listen(ls, 8) == SOCKET_ERROR) die("listen failed");
+    fprintf(stderr, "[serve] tcp 127.0.0.1:%d  -- send one sentence per line\n", port);
+    fflush(stderr);
+
+    Feed fd = {0};
+    char in[4096];
+    for (;;) {
+        SOCKET c = accept(ls, NULL, NULL);
+        if (c == INVALID_SOCKET) continue;
+        for (;;) {
+            int n = recv(c, in, sizeof in, 0);
+            if (n <= 0) break;
+            for (int i = 0; i < n; i++)
+                feed_byte(&fd, in[i], m, wav, ply, is_ipa, chunk, halo, quiet, ids);
         }
-        while (n && line[n - 1] == '\r') n--;
-        line[n] = 0;
-        if (!n) continue;
-        utt++;
-        model_reset(m);
-        double lt = now_s();
-        int st = 0;
-        size_t sm = say(m, wav, ply, line, is_ipa, chunk, halo, quiet, ids, &st);
-        *samples += sm;
-        *steps += st;
-        if (!quiet)
-            fprintf(stderr, "[utt %d] %s   %.2fs audio  %.0f ms\n", utt, line, sm / (double)SR,
-                    (now_s() - lt) * 1000.0);
-        fflush(stderr);
-        wav_patch(wav);                  /* so a killed daemon still leaves a playable file */
-        n = 0;
+        closesocket(c);
+        if (fd.n)                        /* client sent a last line without a newline */
+            feed_byte(&fd, '\n', m, wav, ply, is_ipa, chunk, halo, quiet, ids);
     }
 }
 
@@ -755,6 +814,7 @@ int main(int argc, char** argv)
     const char* voice = "af_heart";
     int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1, play = 0;
     int lines = 0;
+    int port = 0;
     const char* follow_path = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -769,6 +829,7 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
         else if (!strcmp(a, "-i") || !strcmp(a, "--stdin-lines")) lines = 1;
         else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) follow_path = argv[++i];
+        else if (!strcmp(a, "--serve")) port = atoi(argv[++i]);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
                    "                     [--chunk 32] [--halo 8] [-j threads] [-p] [-q]\n"
@@ -780,16 +841,18 @@ int main(int argc, char** argv)
                    "                   warm: text can be piped in and is spoken as it arrives\n"
                    "  -f,--follow FILE  speak every line appended to FILE, forever. Start it once\n"
                    "                   and any agent can talk by appending one line per sentence\n"
+                   "  --serve PORT   listen on 127.0.0.1:PORT and speak every line a client sends\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }
         else text = a;
     }
     if (chunk < 1 || halo < 0 || chunk + halo > 512) die("bad --chunk/--halo");
+    if (port && (port < 1 || port > 65535)) die("bad --serve port");
     if (threads < 1) threads = 1;
 
     char* owned = NULL;
-    if (!lines && !follow_path) {
+    if (!lines && !follow_path && !port) {
         if (!text) text = owned = read_stdin();
         if (!*text) die("empty input");
     }
@@ -818,9 +881,10 @@ int main(int argc, char** argv)
     double t0 = now_s(), c0 = proc_cpu_s();
     int n_steps = 0;
     size_t total_samples = 0;
-    if (follow_path) {
-        follow(&m, &wav, &ply, follow_path, is_ipa, chunk, halo, quiet, ids, &total_samples,
-               &n_steps);
+    if (port) {
+        serve(&m, &wav, &ply, port, is_ipa, chunk, halo, quiet, ids);
+    } else if (follow_path) {
+        follow(&m, &wav, &ply, follow_path, is_ipa, chunk, halo, quiet, ids);
     } else if (lines) {
         char buf[16384];
         int ln = 0;

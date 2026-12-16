@@ -1,0 +1,40 @@
+[vocab] 114 phonemes
+[ort] 1.31.0 (api v31)
+[ort] chotu_tts_v0_3_int8_mm.onnx  (12 in / 10 out)
+[ipa] juː ˈæskt mˌiː tə jˈuːz ɪt sˌoʊ hˈɪɹ ɪɾ ˈɪz 
+[ids] 44 phonemes
+[step  0] in=32 (+8 halo) out=103 frames  1169.74 ms
+[step  1] in=12 (+0 halo) out=59 frames  670.14 ms
+[utt 1] You asked me to use it, so here it is.   2.02s audio  2545 ms
+[ipa] ðɛɹ ɪz wˈʌn pɹˈɑːsɛs ɹˈʌnɪŋ ɪnðə bˈækɡɹaʊnd ɹˈaɪt nˈaʊ 
+[ids] 55 phonemes
+[step  0] in=32 (+8 halo) out=129 frames  1493.07 ms
+[step  1] in=23 (+0 halo) out=120 frames  1379.50 ms
+[utt 2] There is one process running in the background right now.   3.11s audio  3509 ms
+[ipa] ɪt ɹˈiːdz ɐ tˈɛkst fˈaɪl ænd spˈiːks wʌtˈɛvɚ ɡˈɛts ɐpˈɛndᵻd tʊ ɪt 
+[ids] 66 phonemes
+[step  0] in=32 (+8 halo) out=143 frames  1692.11 ms
+[step  1] in=32 (+2 halo) out=114 frames  1376.04 ms
+[step  2] in= 2 (+0 halo) out=5 frames   83.58 ms
+[utt 3] It reads a text file and speaks whatever gets appended to it.   3.27s audio  3381 ms
+[ipa] aɪɐm ɐpˈɛndɪŋ ðiːz lˈaɪnz fɹʌm sˈɛpɹət tˈuːl kˈɔːlz 
+[ids] 52 phonemes
+[step  0] in=32 (+8 halo) out=144 frames  1728.13 ms
+[step  1] in=20 (+0 halo) out=109 frames  1257.62 ms
+[utt 4] I am appending these lines from separate tool calls.   3.16s audio  3090 ms
+[ipa] ˈiːtʃ lˈaɪn kˈɔsts mˌiː nˈʌθɪŋ tə sˈɛnd 
+[ids] 40 phonemes
+[step  0] in=32 (+8 halo) out=123 frames  1535.89 ms
+[step  1] in= 8 (+0 halo) out=49 frames  555.74 ms
+[utt 5] Each line costs me nothing to send.   2.15s audio  2188 ms
+[ipa] ðə spˈiːkɚ nˈɛvɚ ɹᵻstˈɑːɹts sˌoʊ ðə vˈɔɪs nˈɛvɚ wˈɔːɹmz ˌʌp twˈaɪs 
+[ids] 67 phonemes
+[step  0] in=32 (+8 halo) out=118 frames  1419.18 ms
+[step  1] in=32 (+3 halo) out=131 frames  1568.07 ms
+[step  2] in= 3 (+0 halo) out=35 frames  368.26 ms
+[utt 6] The speaker never restarts, so the voice never warms up twice.   3.55s audio  3513 ms
+[ipa] wˈʌn sˈɛʃən sˈɪns ðə fˈɜːst sˈɛntəns 
+[ids] 37 phonemes
+[step  0] in=32 (+5 halo) out=117 frames  1379.79 ms
+[step  1] in= 5 (+0 halo) out=46 frames  570.10 ms
+[utt 7] One session, since the first sentence.   2.04s audio  2040 ms
