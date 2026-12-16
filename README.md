@@ -38,6 +38,7 @@ chotu_tts.exe "Hello world, this is Chotu TTS." -o hello.wav
 ```
 chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
                           [--chunk 32] [--halo 8] [-j threads] [-p] [-q]
+                          [-i | -f FILE]
 
   -o, --out      输出 WAV（默认 out.wav，24 kHz / 16 bit / 单声道）
   -v, --voice    音色名，读同目录下的 <name>.bin（默认 af_heart）
@@ -47,11 +48,29 @@ chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
   -p, --play     边生成边播放（waveOut），同时照常写 -o 指定的 WAV
   -j, --threads  onnxruntime 线程数（默认 1；模型很小，多线程基本没用）
   -q, --quiet    只输出最终一行统计
+  -i, --stdin-lines  stdin 一行 = 一句，说一句再读下一行（session 不重建）
+  -f, --follow FILE  常驻：跟随 FILE，谁往里追加一行就念一行，直到被 kill
 无文本参数时从 stdin 读（方便管道）
 
 `-p` 是真正的边生成边播：模型一出声就往声卡里塞，不等整句。缓冲区是 3 × 100 ms，
 所以首音延迟 ≈ 模型出第一块的时间 + 100 ms。实测 2.10 s 的句子，`cpu` 仍是 31 ms（模型
 没变慢），`wall` 变成 2.1 s（被声卡拖成实时）——这就是它应该有的样子。
+
+## 给 agent 用：常驻口
+
+`-i` 和 `-f` 解决同一件事——一次调用只吭一声，进程一死就没了，agent 握不住它。
+
+```bat
+REM 启一次，之后不用再建 session
+start /b chotu_tts.exe --follow talk.txt -p
+REM 任何进程（agent 的每个 tool call 都算）想说什么就往里追加一行
+echo The build is green.>> talk.txt
+echo Two tests are still red.>> talk.txt
+```
+
+追加是瞬时的，不用等音频播完；念的事由那个常驻进程负责。所以 agent 可以一句一句往外
+丢，中间不会出现「进程重建 + 重新加载模型」的间隙。`--ipa` 模式下这个文件也可以直接写
+IPA。每念完一句会把 WAV 头补好，所以 kill 掉也不会留下坏文件。
 ```
 
 ## 流式协议（读 ONNX 图 + `config.json` 反推出来的）

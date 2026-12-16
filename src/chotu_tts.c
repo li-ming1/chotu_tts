@@ -331,15 +331,22 @@ static void wav_write(Wav* w, const int16_t* s16, size_t n)
     w->frames += (uint32_t)n;
 }
 
-static void wav_close(Wav* w)
+static void wav_patch(Wav* w)          /* keep the header valid even if we get killed */
 {
     uint8_t b[4];
+    fflush(w->f);
     put32(b, 36 + w->frames * 2);
     fseek(w->f, 4, SEEK_SET);
     fwrite(b, 1, 4, w->f);
     put32(b, w->frames * 2);
     fseek(w->f, 40, SEEK_SET);
     fwrite(b, 1, 4, w->f);
+    fseek(w->f, 44 + (long)w->frames * 2, SEEK_SET);   /* back to the audio end */
+}
+
+static void wav_close(Wav* w)
+{
+    wav_patch(w);
     fclose(w->f);
 }
 
@@ -655,6 +662,47 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
     return samples;
 }
 
+/* tail FILE and speak every complete line appended to it; runs until killed */
+static void follow(Model* m, Wav* wav, Player* ply, const char* path, int is_ipa, int chunk,
+                   int halo, int quiet, int64_t* ids, size_t* samples, int* steps)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) f = fopen(path, "ab");          /* create it if missing */
+    if (!f) die("cannot open --follow file");
+
+    char line[16384];
+    size_t n = 0;
+    int utt = 0;
+    for (;;) {
+        int c = fgetc(f);
+        if (c == EOF) {                      /* EOF is sticky on regular files */
+            clearerr(f);
+            Sleep(30);
+            continue;
+        }
+        if (c != '\n') {
+            if (n < sizeof line - 1) line[n++] = (char)c;
+            continue;
+        }
+        while (n && line[n - 1] == '\r') n--;
+        line[n] = 0;
+        if (!n) continue;
+        utt++;
+        model_reset(m);
+        double lt = now_s();
+        int st = 0;
+        size_t sm = say(m, wav, ply, line, is_ipa, chunk, halo, quiet, ids, &st);
+        *samples += sm;
+        *steps += st;
+        if (!quiet)
+            fprintf(stderr, "[utt %d] %s   %.2fs audio  %.0f ms\n", utt, line, sm / (double)SR,
+                    (now_s() - lt) * 1000.0);
+        fflush(stderr);
+        wav_patch(wav);                  /* so a killed daemon still leaves a playable file */
+        n = 0;
+    }
+}
+
 static char* read_stdin(void)
 {
     size_t cap = 4096, n = 0;
@@ -707,6 +755,7 @@ int main(int argc, char** argv)
     const char* voice = "af_heart";
     int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1, play = 0;
     int lines = 0;
+    const char* follow_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -719,6 +768,7 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "--chunk")) chunk = atoi(argv[++i]);
         else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
         else if (!strcmp(a, "-i") || !strcmp(a, "--stdin-lines")) lines = 1;
+        else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) follow_path = argv[++i];
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
                    "                     [--chunk 32] [--halo 8] [-j threads] [-p] [-q]\n"
@@ -728,6 +778,8 @@ int main(int argc, char** argv)
                    "  --halo   lookahead phonemes of context per call (default 8, must be > 0)\n"
                    "  -i,--stdin-lines  speak one utterance per stdin line, keeping the session\n"
                    "                   warm: text can be piped in and is spoken as it arrives\n"
+                   "  -f,--follow FILE  speak every line appended to FILE, forever. Start it once\n"
+                   "                   and any agent can talk by appending one line per sentence\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }
@@ -737,7 +789,7 @@ int main(int argc, char** argv)
     if (threads < 1) threads = 1;
 
     char* owned = NULL;
-    if (!lines) {
+    if (!lines && !follow_path) {
         if (!text) text = owned = read_stdin();
         if (!*text) die("empty input");
     }
@@ -766,7 +818,10 @@ int main(int argc, char** argv)
     double t0 = now_s(), c0 = proc_cpu_s();
     int n_steps = 0;
     size_t total_samples = 0;
-    if (lines) {
+    if (follow_path) {
+        follow(&m, &wav, &ply, follow_path, is_ipa, chunk, halo, quiet, ids, &total_samples,
+               &n_steps);
+    } else if (lines) {
         char buf[16384];
         int ln = 0;
         while (fgets(buf, sizeof buf, stdin)) {
