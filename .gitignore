@@ -1,0 +1,17 @@
+# build output
+*.exe
+*.obj
+*.o
+
+# generated audio
+*.wav
+
+# model weights and native runtime: downloaded, not source
+*.onnx
+onnxruntime.dll
+espeak-ng.dll
+espeak-ng-data/
+
+# python
+__pycache__/
+*.pyc

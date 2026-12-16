@@ -1,0 +1,616 @@
+/* chotu_tts.c -- Chotu-TTS v0.3.4 (streaming, 24 kHz, English) in plain C11.
+ *
+ * Pipeline:  text --espeak-ng--> IPA --vocab.json--> phoneme ids
+ *            ids --onnxruntime--> 24 kHz float audio --+--> WAV
+ *
+ * Both native deps are loaded with LoadLibrary at runtime, so building needs
+ * no import libraries and no .lib files:
+ *     onnxruntime.dll  (required)
+ *     espeak-ng.dll + espeak-ng-data/ (optional: only for plain-text input,
+ *                                      skip with --ipa)
+ *
+ * Redistributable layout next to the exe (all of it in this folder):
+ *     onnxruntime.dll  chotu_tts_v0_3_int8_mm.onnx  vocab.json  af_heart.bin
+ *     espeak-ng.dll  espeak-ng-data\
+ *
+ * build:  gcc -O2 -std=c11 -o chotu_tts.exe chotu_tts.c
+ * run  :  chotu_tts.exe "hello world" -o hello.wav
+ *         chotu_tts.exe --ipa "həlˈoʊ wˈɜːld" -o hello.wav
+ *
+ * Streaming protocol (reverse engineered from the ONNX graph + config.json):
+ *   every call feeds the next `commit` phonemes plus `halo` phonemes of right
+ *   context, returns the audio for the committed phonemes only, and hands back
+ *   all vocoder/predictor state.  halo=0 truncates the tail (measured: 209
+ *   frames instead of 242 for a 49 phoneme sentence), so keep halo>0.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <windows.h>
+#include <shellapi.h>
+#include "onnxruntime_c_api.h"
+
+#define SR          24000          /* config.json: sample_rate */
+#define HOP         300            /* config.json: hop_80hz (80 Hz frame) */
+#define CHUNK_DEF   8              /* config.json: chunk_size_default */
+#define HALO_DEF    8              /* config.json: lookahead_halo_phonemes */
+#define MAX_PHON    8192
+
+static void die(const char* m)
+{
+    fprintf(stderr, "chotu_tts: %s\n", m);
+    exit(1);
+}
+static void* xmalloc(size_t n)
+{
+    void* p = malloc(n ? n : 1);
+    if (!p) die("out of memory");
+    return p;
+}
+
+/* exe directory with trailing backslash (static buffer) */
+static const char* exe_dir(void)
+{
+    static char dir[MAX_PATH] = { 0 };
+    if (!dir[0]) {
+        wchar_t w[MAX_PATH];
+        GetModuleFileNameW(NULL, w, MAX_PATH);
+        char u[MAX_PATH * 2] = { 0 };
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, NULL, NULL);
+        char* s = strrchr(u, '\\');
+        if (s) s[1] = 0;
+        strcpy(dir, u);
+    }
+    return dir;
+}
+
+/* same, prefixed onto a relative name */
+static const char* beside_exe(const char* name)
+{
+    static char buf[MAX_PATH * 2];
+    snprintf(buf, sizeof buf, "%s%s", exe_dir(), name);
+    return buf;
+}
+
+/* ============================ onnxruntime ============================ */
+static const OrtApi* ort = NULL;
+static OrtEnv* g_env = NULL;
+static OrtMemoryInfo* g_mem = NULL;
+
+#define OK(expr)                                                                     \
+    do {                                                                             \
+        OrtStatus* _st = (expr);                                                     \
+        if (_st) {                                                                   \
+            fprintf(stderr, "\n[onnxruntime] %s\n", ort->GetErrorMessage(_st));      \
+            ort->ReleaseStatus(_st);                                                 \
+            exit(1);                                                                 \
+        }                                                                            \
+    } while (0)
+
+static void ort_load(void)
+{
+    HMODULE h = LoadLibraryA(beside_exe("onnxruntime.dll"));
+    if (!h) h = LoadLibraryA("onnxruntime.dll");
+    if (!h) die("cannot load onnxruntime.dll (put it next to the exe)");
+
+    typedef const OrtApiBase*(ORT_API_CALL * GetApiBaseFn)(void);
+    GetApiBaseFn fn = (GetApiBaseFn)(void*)GetProcAddress(h, "OrtGetApiBase");
+    if (!fn) die("onnxruntime.dll has no OrtGetApiBase export");
+
+    const OrtApiBase* base = fn();
+    /* OrtApi only grows with new versions, so an older version still works */
+    static const int versions[] = { ORT_API_VERSION, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11,
+                                    10, 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    int chosen = 0;
+    for (size_t i = 0; i < sizeof versions / sizeof versions[0] && !ort; i++) {
+        ort = base->GetApi(versions[i]);
+        chosen = versions[i];
+    }
+    if (!ort) die("onnxruntime.dll is too old for this header");
+    fprintf(stderr, "[ort] %s (api v%d)\n", base->GetVersionString(), chosen);
+
+    OK(ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "chotu_tts", &g_env));
+    OK(ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_mem));
+}
+
+static size_t dtype_size(ONNXTensorElementDataType t)
+{
+    switch (t) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: return 4;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: return 8;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: return 4;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: return 1;
+    default: die("unsupported tensor element type in model");
+    }
+    return 0;
+}
+
+/* ============================== vocab ============================== */
+typedef struct {
+    char key[8];   /* UTF-8 phoneme, not NUL terminated internally */
+    int len;
+    int id;
+} Ph;
+
+static Ph vocab[256];
+static int n_vocab = 0;
+
+/* vocab.json is a flat {"phoneme": id, ...} map; only \" is escaped in it. */
+static void vocab_load(const char* path)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "chotu_tts: cannot open %s\n", path);
+        exit(1);
+    }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char* s = xmalloc((size_t)n + 1);
+    if (fread(s, 1, (size_t)n, f) != (size_t)n) die("short read on vocab.json");
+    s[n] = 0;
+    fclose(f);
+
+    char* p = s;
+    while (*p && n_vocab < 256) {
+        p = strchr(p, '"');
+        if (!p) break;
+        p++;
+        char key[8];
+        int klen = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;     /* \" -> " */
+            if (klen < (int)sizeof key) key[klen++] = *p;
+            p++;
+        }
+        if (!*p) break;
+        p++;                                  /* closing quote */
+        char* colon = strchr(p, ':');
+        if (!colon) break;
+        int id = atoi(colon + 1);
+        if (klen > 0) {
+            memcpy(vocab[n_vocab].key, key, (size_t)klen);
+            vocab[n_vocab].len = klen;
+            vocab[n_vocab].id = id;
+            n_vocab++;
+        }
+        p = colon + 1;
+    }
+    free(s);
+    if (n_vocab < 100) die("vocab.json looks wrong");
+    fprintf(stderr, "[vocab] %d phonemes\n", n_vocab);
+}
+
+/* greedy longest-match: "ɜː" is two phonemes, "ʧ" one, " " one, ... */
+static int ipa_to_ids(const char* ipa, int64_t* out, int cap)
+{
+    int n = 0, unknown = 0;
+    const unsigned char* p = (const unsigned char*)ipa;
+    while (*p) {
+        int best = 0;
+        for (int len = 4; len >= 1 && !best; len--) {
+            int avail = 0;
+            while (avail < len && p[avail]) avail++;   /* UTF-8 never has 0 inside */
+            if (avail < len) continue;
+            for (int i = 0; i < n_vocab; i++) {
+                if (vocab[i].len == len && !memcmp(vocab[i].key, p, (size_t)len)) {
+                    if (n >= cap) die("phoneme sequence too long");
+                    out[n++] = vocab[i].id;
+                    best = len;
+                    break;
+                }
+            }
+        }
+        if (!best) {
+            if (unknown++ < 8) fprintf(stderr, "[warn] drop unknown IPA byte 0x%02x\n", *p);
+            best = 1;
+        }
+        p += best;
+    }
+    return n;
+}
+
+/* ============================ espeak-ng G2P ============================ */
+#define ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS 2
+#define ESPEAK_CHARS_UTF8 1
+#define ESPEAK_PHONEMES_IPA 0x02
+
+static char* text_to_ipa(const char* text)
+{
+    HMODULE h = LoadLibraryA(beside_exe("espeak-ng.dll"));
+    if (!h) h = LoadLibraryA("espeak-ng.dll");
+    if (!h)
+        die("cannot load espeak-ng.dll (put espeak-ng.dll + espeak-ng-data\\ next to "
+            "the exe, or pass IPA text directly with --ipa)");
+
+    typedef int(__cdecl * init_t)(int, int, const char*, int);
+    typedef int(__cdecl * voice_t)(const char*);
+    typedef const char*(__cdecl * ttp_t)(const void**, int, int);
+    init_t ep_init = (init_t)(void*)GetProcAddress(h, "espeak_Initialize");
+    voice_t ep_voice = (voice_t)(void*)GetProcAddress(h, "espeak_SetVoiceByName");
+    ttp_t ep_ttp = (ttp_t)(void*)GetProcAddress(h, "espeak_TextToPhonemes");
+    if (!ep_init || !ep_voice || !ep_ttp) die("espeak-ng.dll is missing expected exports");
+
+    if (ep_init(ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS, 0, beside_exe("espeak-ng-data"), 0) <= 0)
+        die("espeak_Initialize failed (is espeak-ng-data\\ next to the exe?)");
+    if (ep_voice("en-us") != 0) fprintf(stderr, "[espeak] voice en-us unavailable, using default\n");
+
+    size_t cap = strlen(text) * 4 + 256, n = 0;
+    char* out = xmalloc(cap);
+    out[0] = 0;
+    const void* p = text;
+    const char* s;
+    while ((s = ep_ttp(&p, ESPEAK_CHARS_UTF8, ESPEAK_PHONEMES_IPA)) != NULL && *s) {
+        size_t k = strlen(s);
+        if (n + k + 2 > cap) {
+            cap = (n + k + 2) * 2;
+            char* bigger = realloc(out, cap);
+            if (!bigger) die("out of memory");
+            out = bigger;
+        }
+        memcpy(out + n, s, k);
+        n += k;
+        out[n++] = ' ';      /* word separator; id 16 is in the vocab */
+        out[n] = 0;
+    }
+    return out;
+}
+
+/* ================================ WAV ================================ */
+typedef struct {
+    FILE* f;
+    uint32_t frames;
+} Wav;
+
+static void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+static void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+
+static void wav_open(Wav* w, const char* path)
+{
+    w->f = fopen(path, "wb");
+    if (!w->f) {
+        fprintf(stderr, "chotu_tts: cannot write %s\n", path);
+        exit(1);
+    }
+    w->frames = 0;
+    uint8_t h[44] = { 0 };
+    memcpy(h, "RIFF", 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    put32(h + 16, 16);
+    put16(h + 20, 1);              /* PCM */
+    put16(h + 22, 1);              /* mono */
+    put32(h + 24, SR);
+    put32(h + 28, SR * 2);         /* byte rate */
+    put16(h + 32, 2);              /* block align */
+    put16(h + 34, 16);             /* bits */
+    memcpy(h + 36, "data", 4);
+    fwrite(h, 1, sizeof h, w->f);
+}
+
+static void wav_write(Wav* w, const float* pcm, size_t n)
+{
+    if (!n) return;
+    int16_t* s16 = xmalloc(n * sizeof *s16);
+    for (size_t i = 0; i < n; i++) {
+        float v = pcm[i];
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        s16[i] = (int16_t)(v * 32767.0f);
+    }
+    fwrite(s16, sizeof *s16, n, w->f);
+    w->frames += (uint32_t)n;
+    free(s16);
+}
+
+static void wav_close(Wav* w)
+{
+    uint8_t b[4];
+    put32(b, 36 + w->frames * 2);
+    fseek(w->f, 4, SEEK_SET);
+    fwrite(b, 1, 4, w->f);
+    put32(b, w->frames * 2);
+    fseek(w->f, 40, SEEK_SET);
+    fwrite(b, 1, 4, w->f);
+    fclose(w->f);
+}
+
+/* ============================== model ============================== */
+typedef struct {
+    char name[64];
+    int64_t shape[8];
+    size_t rank;
+    ONNXTensorElementDataType type;
+    size_t elem_size;      /* 4 or 8 */
+    size_t count;          /* elements, with dynamic dims filled in */
+    void* data;
+    OrtValue* val;
+} Slot;
+
+typedef struct {
+    OrtSession* s;
+    size_t n_in, n_out;
+    char** in_names;
+    char** out_names;
+    Slot in[16];
+    Slot st[16];           /* state tensors = inputs 3..12, filled after each run */
+} Model;
+
+static void model_open(Model* m, const int threads)
+{
+    if (!ort) ort_load();
+    static const char* candidates[] = { "chotu_tts_v0_3_int8_mm.onnx",
+                                        "chotu_tts_v0_3_int8_all.onnx",
+                                        "chotu_tts_v0_3_fp32.onnx" };
+    const char* file = NULL;
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++)
+        if (GetFileAttributesA(beside_exe(candidates[i])) != INVALID_FILE_ATTRIBUTES) {
+            file = candidates[i];
+            break;
+        }
+    if (!file) die("no chotu_tts_v0_3_*.onnx next to the exe");
+
+    wchar_t wpath[MAX_PATH];
+    MultiByteToWideChar(CP_UTF8, 0, beside_exe(file), -1, wpath, MAX_PATH);
+
+    OrtSessionOptions* so = NULL;
+    OK(ort->CreateSessionOptions(&so));
+    OK(ort->SetIntraOpNumThreads(so, threads));
+    OK(ort->SetSessionGraphOptimizationLevel(so, ORT_ENABLE_ALL));   /* 1 ms graph, worth it */
+    OrtStatus* st = ort->CreateSession(g_env, wpath, so, &m->s);
+    ort->ReleaseSessionOptions(so);
+    if (st) {
+        fprintf(stderr, "\n[onnxruntime] %s\n  while loading %s\n", ort->GetErrorMessage(st), file);
+        exit(1);
+    }
+    OK(ort->SessionGetInputCount(m->s, &m->n_in));
+    OK(ort->SessionGetOutputCount(m->s, &m->n_out));
+    if (m->n_in != 12 || m->n_out != 10) {
+        fprintf(stderr, "chotu_tts: model has %zu inputs / %zu outputs, expected 12 / 10\n",
+                m->n_in, m->n_out);
+        exit(1);
+    }
+
+    m->in_names = xmalloc(m->n_in * sizeof(char*));
+    m->out_names = xmalloc(m->n_out * sizeof(char*));
+    OrtAllocator* alloc = NULL;
+    OK(ort->GetAllocatorWithDefaultOptions(&alloc));
+
+    for (size_t i = 0; i < m->n_in; i++) {
+        Slot* s = &m->in[i];
+        OK(ort->SessionGetInputName(m->s, i, alloc, &m->in_names[i]));
+        snprintf(s->name, sizeof s->name, "%s", m->in_names[i]);
+
+        OrtTypeInfo* ti = NULL;
+        const OrtTensorTypeAndShapeInfo* ts = NULL;
+        OK(ort->SessionGetInputTypeInfo(m->s, i, &ti));
+        OK(ort->CastTypeInfoToTensorInfo(ti, &ts));
+        OK(ort->GetDimensionsCount(ts, &s->rank));
+        if (s->rank > 8) die("tensor rank too large");
+        OK(ort->GetDimensions(ts, s->shape, s->rank));
+        OK(ort->GetTensorElementType(ts, &s->type));
+        s->elem_size = dtype_size(s->type);
+        ort->ReleaseTypeInfo(ti);
+
+        size_t count = 1;
+        for (size_t d = 0; d < s->rank; d++) count *= (size_t)s->shape[d];   /* -1 stays 0-ish */
+        s->count = count;   /* 0 for phoneme_chunk (dynamic chunk_len) */
+    }
+    for (size_t i = 0; i < m->n_out; i++) OK(ort->SessionGetOutputName(m->s, i, alloc, &m->out_names[i]));
+
+    if (strcmp(m->in[0].name, "phoneme_chunk") || strcmp(m->in[1].name, "voice_vec") ||
+        strcmp(m->in[2].name, "commit_len"))
+        die("model inputs are not in the expected order");
+    if (strcmp(m->out_names[0], "audio_chunk")) die("model output 0 is not audio_chunk");
+
+    /* voice_vec, commit_len and the 10 state tensors are all statically shaped */
+    for (size_t i = 1; i < m->n_in; i++) {
+        Slot* s = &m->in[i];
+        if (s->count == 0) {
+            fprintf(stderr, "chotu_tts: input %s has a dynamic shape we cannot fill\n", s->name);
+            exit(1);
+        }
+        s->data = xmalloc(s->count * s->elem_size);
+        memset(s->data, 0, s->count * s->elem_size);
+        OK(ort->CreateTensorWithDataAsOrtValue(g_mem, s->data, s->count * s->elem_size, s->shape,
+                                               s->rank, s->type, &s->val));
+        if (i >= 3) m->st[i - 3] = *s;      /* state slot shares the same buffer */
+    }
+    fprintf(stderr, "[ort] %s  (%zu in / %zu out)\n", file, m->n_in, m->n_out);
+}
+
+/* write the voice vector into input 1 */
+static void model_set_voice(Model* m, const char* path)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "chotu_tts: cannot open voice %s\n", path);
+        exit(1);
+    }
+    size_t want = m->in[1].count * m->in[1].elem_size;
+    size_t got = fread(m->in[1].data, 1, want, f);
+    fclose(f);
+    if (got != want) {
+        fprintf(stderr, "chotu_tts: voice %s is %zu bytes, model wants %zu\n", path, got, want);
+        exit(1);
+    }
+}
+
+/* audio for `commit` phonemes; `halo` extra phonemes give the model right context */
+static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* wav,
+                       long* frames_out)
+{
+    Slot* ph = &m->in[0];
+    Slot* cm = &m->in[2];
+    int body = commit + halo;
+
+    if (ph->val) { ort->ReleaseValue(ph->val); ph->val = NULL; }
+    free(ph->data);
+    ph->data = xmalloc((size_t)body * sizeof(int64_t));
+    memcpy(ph->data, ids, (size_t)body * sizeof(int64_t));
+    int64_t shape[2] = { 1, body };
+    OK(ort->CreateTensorWithDataAsOrtValue(g_mem, ph->data, (size_t)body * sizeof(int64_t), shape,
+                                           2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &ph->val));
+    ((int64_t*)cm->data)[0] = commit;
+
+    OrtValue* ins[16];
+    OrtValue* outs[16] = { 0 };
+    for (size_t i = 0; i < m->n_in; i++) ins[i] = m->in[i].val;
+    OK(ort->Run(m->s, NULL, (const char* const*)m->in_names, (const OrtValue* const*)ins, m->n_in,
+                (const char* const*)m->out_names, m->n_out, outs));
+
+    /* audio_chunk -> WAV */
+    OrtTensorTypeAndShapeInfo* info = NULL;
+    OK(ort->GetTensorTypeAndShape(outs[0], &info));
+    size_t n = 0;
+    OK(ort->GetTensorShapeElementCount(info, &n));
+    ort->ReleaseTensorTypeAndShapeInfo(info);
+    float* pcm = NULL;
+    OK(ort->GetTensorMutableData(outs[0], (void**)&pcm));
+    wav_write(wav, pcm, n);
+    *frames_out = (long)(n / HOP);
+
+    /* new_* (outputs 1..10) -> the matching state input buffers */
+    for (size_t j = 0; j < m->n_out - 1; j++) {
+        Slot* s = &m->st[j];
+        OK(ort->GetTensorTypeAndShape(outs[j + 1], &info));
+        size_t cnt = 0;
+        OK(ort->GetTensorShapeElementCount(info, &cnt));
+        ort->ReleaseTensorTypeAndShapeInfo(info);
+        if (cnt != s->count) {
+            fprintf(stderr,
+                    "chotu_tts: state %s changed size (%zu vs %zu) -- model/python mismatch\n",
+                    s->name, cnt, s->count);
+            exit(1);
+        }
+        void* src = NULL;
+        OK(ort->GetTensorMutableData(outs[j + 1], &src));
+        memcpy(s->data, src, cnt * s->elem_size);
+    }
+    for (size_t j = 0; j < m->n_out; j++) ort->ReleaseValue(outs[j]);
+}
+
+/* ================================ main ================================ */
+static char* read_stdin(void)
+{
+    size_t cap = 4096, n = 0;
+    char* s = xmalloc(cap);
+    size_t k;
+    while ((k = fread(s + n, 1, cap - n - 1, stdin)) > 0) {
+        n += k;
+        if (n + 1 >= cap) {
+            cap *= 2;
+            char* b = realloc(s, cap);
+            if (!b) die("out of memory");
+            s = b;
+        }
+    }
+    s[n] = 0;
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
+    return s;
+}
+
+/* main(argc,argv) arrives through the ANSI code page, which destroys IPA text
+ * ("həlˈoʊ" becomes '?'). Re-read the real command line and hand out UTF-8. */
+static char** utf8_argv(int* argc)
+{
+    int n = 0;
+    wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (!w || n < 1) return NULL;
+    char** a = xmalloc((size_t)n * sizeof *a);
+    for (int i = 0; i < n; i++) {
+        int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+        a[i] = xmalloc((size_t)len);
+        WideCharToMultiByte(CP_UTF8, 0, w[i], -1, a[i], len, NULL, NULL);
+    }
+    LocalFree(w);
+    *argc = n;
+    return a;
+}
+
+int main(int argc, char** argv)
+{
+    {
+        int n2 = 0;
+        char** a2 = utf8_argv(&n2);
+        if (a2) {
+            argc = n2;
+            argv = a2;
+        }
+    }
+    const char* text = NULL;
+    const char* out = "out.wav";
+    const char* voice = "af_heart";
+    int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1;
+
+    for (int i = 1; i < argc; i++) {
+        const char* a = argv[i];
+        if (!strcmp(a, "-o") || !strcmp(a, "--out")) out = argv[++i];
+        else if (!strcmp(a, "-v") || !strcmp(a, "--voice")) voice = argv[++i];
+        else if (!strcmp(a, "--ipa")) is_ipa = 1;
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
+        else if (!strcmp(a, "-j") || !strcmp(a, "--threads")) threads = atoi(argv[++i]);
+        else if (!strcmp(a, "--chunk")) chunk = atoi(argv[++i]);
+        else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
+                   "                     [--chunk 8] [--halo 8] [-j threads] [-q]\n"
+                   "  --ipa    treat the argument as IPA (skips espeak-ng)\n"
+                   "  --chunk  phonemes committed per model call (8 = config default)\n"
+                   "  --halo   lookahead phonemes of context per call (8 = config default)\n"
+                   "no text argument: text is read from stdin\n");
+            return 0;
+        }
+        else text = a;
+    }
+    if (chunk < 1 || halo < 0 || chunk + halo > 512) die("bad --chunk/--halo");
+    if (threads < 1) threads = 1;
+
+    char* owned = NULL;
+    if (!text) text = owned = read_stdin();
+    if (!*text) die("empty input");
+
+    char voice_path[MAX_PATH * 2];
+    snprintf(voice_path, sizeof voice_path, "%s%s.bin", exe_dir(), voice);
+
+    char* ipa = is_ipa ? (char*)text : text_to_ipa(text);
+    vocab_load(beside_exe("vocab.json"));
+    int64_t* ids = xmalloc(MAX_PHON * sizeof *ids);
+    int n_ids = ipa_to_ids(ipa, ids, MAX_PHON);
+    if (!n_ids) die("no phonemes recognised");
+    if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n_ids);
+
+    Model m;
+    memset(&m, 0, sizeof m);
+    model_open(&m, threads);
+    model_set_voice(&m, voice_path);
+
+    Wav wav;
+    wav_open(&wav, out);
+
+    uint64_t t0 = GetTickCount64();
+    int n_steps = 0;
+    for (int i = 0; i < n_ids;) {
+        int commit = n_ids - i < chunk ? n_ids - i : chunk;
+        int body = n_ids - i < chunk + halo ? n_ids - i : chunk + halo;
+        long frames = 0;
+        model_step(&m, ids + i, commit, body - commit, &wav, &frames);
+        if (!quiet)
+            fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames (%.2fs) total=%.2fs\n",
+                    n_steps, commit, body - commit, frames, frames * (double)HOP / SR,
+                    wav.frames / (double)SR);
+        i += commit;
+        n_steps++;
+    }
+    double sec = wav.frames / (double)SR;
+    double cpu = (GetTickCount64() - t0) / 1000.0;
+    wav_close(&wav);
+
+    fprintf(stderr, "[done] %s  %d steps  %.2fs audio  %.0fms cpu  RTF %.3f  speed %.0fx\n", out,
+            n_steps, sec, cpu * 1000.0, cpu > 0 ? cpu / sec : 0.0, cpu > 0 ? sec / cpu : 0.0);
+    free(owned);
+    free(ids);
+    if (!is_ipa) free(ipa);
+    return 0;
+}

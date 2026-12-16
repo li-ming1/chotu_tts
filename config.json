@@ -1,0 +1,314 @@
+{
+  "model": "Chotu-TTS-v0.3",
+  "revision": "v0.3.4-s15",
+  "sample_rate": 24000,
+  "frame_rate_hz": 80,
+  "hop_80hz": 300,
+  "n_fft": 512,
+  "n_bins": 257,
+  "win_out": 512,
+  "ola_tail": 212,
+  "chunk_size_default": 8,
+  "lookahead_halo_phonemes": 8,
+  "params": {
+    "total": 806015
+  },
+  "predictor_config": {
+    "vocab_size": 179,
+    "pad_id": 178,
+    "bos_id": 0,
+    "eos_id": 0,
+    "num_speakers": 8,
+    "voice_dim": 224,
+    "enc_dim": 96,
+    "enc_heads": 4,
+    "enc_loops": 4,
+    "enc_window": 60,
+    "enc_sinks": 2,
+    "enc_lookahead": 2,
+    "dec_dim": 160,
+    "dec_heads": 4,
+    "dec_loops": 4,
+    "dec_window": 122,
+    "dec_sinks": 2,
+    "dec_lookahead": 4,
+    "film_hidden": 16,
+    "n_mcep": 48,
+    "n_bap": 5,
+    "n_latent": 32,
+    "explicit_energy_80hz": true
+  },
+  "vocoder_config": {
+    "dim": 120,
+    "mid_dim": 240,
+    "head_mid": 48,
+    "in_channels": 88,
+    "spk_dim": 128,
+    "film_hidden": 16,
+    "latent_dim": 32,
+    "lookahead": 1,
+    "noise_bank_frames": 64,
+    "creak_bank_frames": 64
+  },
+  "voices": [
+    "af_heart",
+    "af_bella",
+    "af_nicole",
+    "am_adam",
+    "am_fenrir",
+    "am_michael",
+    "bf_emma",
+    "bm_lewis"
+  ],
+  "onnx_files": {
+    "fp32": "chotu_tts_v0_3_fp32.onnx",
+    "int8_mm": "chotu_tts_v0_3_int8_mm.onnx",
+    "int8_all": "chotu_tts_v0_3_int8_all.onnx"
+  },
+  "verify": {
+    "fp32": {
+      "size_bytes": 3687316,
+      "size_mb": 3.687,
+      "speed_xrt_t1": 101.3,
+      "ttfa_t1_ms": 5.97,
+      "rtf_t1": 0.0099,
+      "utmos_7clean": 4.4018,
+      "utmos_all8": 4.3539,
+      "ws_cos": 0.9174,
+      "raw_lufs": -20.75
+    },
+    "int8_mm": {
+      "size_bytes": 1246743,
+      "size_mb": 1.247,
+      "speed_xrt_t1": 110.4,
+      "ttfa_t1_ms": 5.53,
+      "rtf_t1": 0.0091,
+      "utmos_7clean": 4.3688,
+      "utmos_all8": 4.3094,
+      "ws_cos": 0.9091,
+      "raw_lufs": -20.87
+    },
+    "int8_all": {
+      "size_bytes": 991390,
+      "size_mb": 0.991,
+      "speed_xrt_t1": 110.5,
+      "ttfa_t1_ms": 5.68,
+      "rtf_t1": 0.009,
+      "utmos_7clean": 4.3625,
+      "utmos_all8": 4.3055,
+      "ws_cos": 0.9122,
+      "raw_lufs": -20.83
+    }
+  },
+  "io_schema": {
+    "inputs": [
+      {
+        "name": "phoneme_chunk",
+        "type": "tensor(int64)",
+        "shape": [
+          1,
+          "C"
+        ]
+      },
+      {
+        "name": "voice_vec",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          224
+        ]
+      },
+      {
+        "name": "commit_len",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "enc_kv",
+        "type": "tensor(float)",
+        "shape": [
+          4,
+          2,
+          1,
+          4,
+          60,
+          24
+        ]
+      },
+      {
+        "name": "dec_kv",
+        "type": "tensor(float)",
+        "shape": [
+          4,
+          2,
+          1,
+          4,
+          122,
+          40
+        ]
+      },
+      {
+        "name": "enc_pos",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "dec_pos",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "stem_buf",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          88,
+          3
+        ]
+      },
+      {
+        "name": "conv_buf",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          120,
+          90
+        ]
+      },
+      {
+        "name": "phase_state",
+        "type": "tensor(float)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "ola_tail",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          212
+        ]
+      },
+      {
+        "name": "noise_pos",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "name": "audio_chunk",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          "N_samples"
+        ]
+      },
+      {
+        "name": "new_enc_kv",
+        "type": "tensor(float)",
+        "shape": [
+          4,
+          2,
+          1,
+          4,
+          60,
+          24
+        ]
+      },
+      {
+        "name": "new_dec_kv",
+        "type": "tensor(float)",
+        "shape": [
+          4,
+          2,
+          1,
+          4,
+          122,
+          40
+        ]
+      },
+      {
+        "name": "new_enc_pos",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "new_dec_pos",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "new_stem_buf",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          88,
+          3
+        ]
+      },
+      {
+        "name": "new_conv_buf",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          120,
+          90
+        ]
+      },
+      {
+        "name": "new_phase_state",
+        "type": "tensor(float)",
+        "shape": [
+          1
+        ]
+      },
+      {
+        "name": "new_ola_tail",
+        "type": "tensor(float)",
+        "shape": [
+          1,
+          212
+        ]
+      },
+      {
+        "name": "new_noise_pos",
+        "type": "tensor(int64)",
+        "shape": [
+          1
+        ]
+      }
+    ]
+  },
+  "eval_metrics": {
+    "utmos_7clean": 4.4009,
+    "utmos_all8": 4.3516,
+    "utmos_per_voice": {
+      "af_heart": 4.456,
+      "af_bella": 4.381,
+      "af_nicole": 4.006,
+      "am_adam": 4.45,
+      "am_fenrir": 4.456,
+      "am_michael": 4.438,
+      "bf_emma": 4.3,
+      "bm_lewis": 4.325
+    },
+    "ws_cos": 0.9183,
+    "mcd_db": 4.06,
+    "raw_lufs": -20.76,
+    "f0_std_ratio": 0.8849
+  }
+}
