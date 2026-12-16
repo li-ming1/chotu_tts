@@ -253,8 +253,14 @@ static double proc_cpu_s(void)
 #define ESPEAK_CHARS_UTF8 1
 #define ESPEAK_PHONEMES_IPA 0x02
 
-static char* text_to_ipa(const char* text)
+typedef const char*(__cdecl * ttp_t)(const void**, int, int);
+
+static ttp_t g_ttp;                    /* espeak's init costs ~100 ms and reloads its
+                                          dictionary, so do it once, not per sentence */
+
+static void espeak_load(void)
 {
+    if (g_ttp) return;
     HMODULE h = LoadLibraryA(beside_exe("espeak-ng.dll"));
     if (!h) h = LoadLibraryA("espeak-ng.dll");
     if (!h)
@@ -263,22 +269,25 @@ static char* text_to_ipa(const char* text)
 
     typedef int(__cdecl * init_t)(int, int, const char*, int);
     typedef int(__cdecl * voice_t)(const char*);
-    typedef const char*(__cdecl * ttp_t)(const void**, int, int);
     init_t ep_init = (init_t)(void*)GetProcAddress(h, "espeak_Initialize");
     voice_t ep_voice = (voice_t)(void*)GetProcAddress(h, "espeak_SetVoiceByName");
-    ttp_t ep_ttp = (ttp_t)(void*)GetProcAddress(h, "espeak_TextToPhonemes");
-    if (!ep_init || !ep_voice || !ep_ttp) die("espeak-ng.dll is missing expected exports");
+    g_ttp = (ttp_t)(void*)GetProcAddress(h, "espeak_TextToPhonemes");
+    if (!ep_init || !ep_voice || !g_ttp) die("espeak-ng.dll is missing expected exports");
 
     if (ep_init(ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS, 0, beside_exe("espeak-ng-data"), 0) <= 0)
         die("espeak_Initialize failed (is espeak-ng-data\\ next to the exe?)");
     if (ep_voice("en-us") != 0) fprintf(stderr, "[espeak] voice en-us unavailable, using default\n");
+}
 
+static char* text_to_ipa(const char* text)
+{
+    espeak_load();
     size_t cap = strlen(text) * 4 + 256, n = 0;
     char* out = xmalloc(cap);
     out[0] = 0;
     const void* p = text;
     const char* s;
-    while ((s = ep_ttp(&p, ESPEAK_CHARS_UTF8, ESPEAK_PHONEMES_IPA)) != NULL && *s) {
+    while ((s = g_ttp(&p, ESPEAK_CHARS_UTF8, ESPEAK_PHONEMES_IPA)) != NULL && *s) {
         size_t k = strlen(s);
         if (n + k + 2 > cap) {
             cap = (n + k + 2) * 2;
@@ -862,7 +871,7 @@ static int pump_pending(void)
     for (int i = 0; i < pend_n;) {
         int closed = 0;
         int stopped = client_poll(pend_fd[i], &closed);
-        if (stopped) {
+        if (stopped > 0) {
             closesocket(pend_fd[i]);
             pend_fd[i] = pend_fd[--pend_n];
             return 1;
@@ -884,7 +893,7 @@ static int pump_pending(void)
         if (c == INVALID_SOCKET) return 0;
         int closed = 0;
         int stopped = client_poll(c, &closed);
-        if (stopped) {
+        if (stopped > 0) {
             closesocket(c);
             return 1;
         }
@@ -1055,6 +1064,18 @@ static char** utf8_argv(int* argc)
     return a;
 }
 
+/* ORT spends ~130 ms building kernels during the first Run of a session.  Pay it
+   here, at startup, instead of in front of a listener waiting for the first word. */
+static void model_warm(Model* m)
+{
+    char* ipa = text_to_ipa("warm up");   /* espeak loads its dictionary on first use */
+    free(ipa);
+    int64_t ids[1] = {4};              /* ".": always in the vocab */
+    long frames = 0;
+    model_step(m, ids, 1, 0, NULL, NULL, &frames);
+    model_reset(m);
+}
+
 int main(int argc, char** argv)
 {
     {
@@ -1138,6 +1159,7 @@ int main(int argc, char** argv)
         play = 0;
     }
 
+    model_warm(&m);
     double t0 = now_s(), c0 = proc_cpu_s();
     int n_steps = 0;
     size_t total_samples = 0;
