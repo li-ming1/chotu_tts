@@ -413,6 +413,20 @@ static void player_flush(Player* p)
     }
 }
 
+/* drop everything not yet heard: used by @stop */
+static void player_stop(Player* p)
+{
+    if (!p->hwo) return;
+    waveOutReset(p->hwo);            /* marks every pending buffer done */
+    for (int i = 0; i < PL_BUF; i++) {
+        if (!p->used[i]) continue;
+        waveOutUnprepareHeader(p->hwo, &p->hdr[i], sizeof(WAVEHDR));
+        p->used[i] = 0;
+    }
+    p->fill = 0;
+    p->cur = 0;
+}
+
 static void player_write(Player* p, const int16_t* s, size_t n)
 {
     while (n) {
@@ -546,21 +560,42 @@ static void model_open(Model* m, const int threads)
     fprintf(stderr, "[ort] %s  (%zu in / %zu out)\n", file, m->n_in, m->n_out);
 }
 
-/* write the voice vector into input 1 */
-static void model_set_voice(Model* m, const char* path)
+/* write the voice vector into input 1; 0 means the file is missing or wrong size */
+static int model_set_voice(Model* m, const char* path)
 {
     FILE* f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "chotu_tts: cannot open voice %s\n", path);
-        exit(1);
-    }
+    if (!f) return 0;
     size_t want = m->in[1].count * m->in[1].elem_size;
     size_t got = fread(m->in[1].data, 1, want, f);
     fclose(f);
     if (got != want) {
         fprintf(stderr, "chotu_tts: voice %s is %zu bytes, model wants %zu\n", path, got, want);
-        exit(1);
+        return 0;
     }
+    return 1;
+}
+
+/* playback rate. 1.0 = as generated; anything else resamples, so pitch moves
+   with speed (a tape deck, not a time-stretcher). Deliberate: it doubles as a
+   cheap voice variant and costs 20 lines instead of a WSOLA block. */
+static double g_rate = 1.0;
+static double g_phase = 0.0;             /* fractional source position, carried across chunks */
+
+static size_t resample(const int16_t* in, size_t n, int16_t* out)
+{
+    size_t on = 0;
+    double pos = g_phase;
+    while (pos < (double)n) {
+        size_t i = (size_t)pos;
+        double f = pos - (double)i;
+        double a = in[i];
+        double b = (i + 1 < n) ? in[i + 1] : in[i];
+        double v = a + (b - a) * f;
+        out[on++] = (int16_t)(v < -32768.0 ? -32768.0 : v > 32767.0 ? 32767.0 : v);
+        pos += g_rate;
+    }
+    g_phase = pos - (double)n;           /* always lands in [0, rate) */
+    return on;
 }
 
 /* audio for `commit` phonemes; `halo` extra phonemes give the model right context */
@@ -602,8 +637,16 @@ static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* 
         if (v < -1.0f) v = -1.0f;
         s16[i] = (int16_t)(v * 32767.0f);
     }
-    if (wav) wav_write(wav, s16, n);
-    if (play) player_write(play, s16, n);
+    int16_t* out = s16;
+    size_t on = n;
+    if (g_rate != 1.0) {
+        on = (size_t)((double)n / g_rate) + 2;
+        out = xmalloc(on * sizeof *out);
+        on = resample(s16, n, out);
+    }
+    if (wav) wav_write(wav, out, on);
+    if (play) player_write(play, out, on);
+    if (out != s16) free(out);
     free(s16);
     *frames_out = (long)(n / HOP);
 
@@ -643,6 +686,21 @@ static int is_english(const char* s)
     return 1;
 }
 
+/* In --serve mode the daemon keeps talking while clients arrive, so it has to take
+   them off the listen socket itself. A connection whose first byte is '@' is pure
+   control and runs at once (@stop really does stop). Anything else is speech: it
+   is parked still-unread and served in order afterwards, so a burst of sentences
+   never drops or reorders anything. Control connections skip the token -- they can
+   change voice/rate or stop, but they cannot make the daemon talk.
+   g_ls stays invalid outside --serve, which disables all of this. */
+static SOCKET g_ls = INVALID_SOCKET;
+static int g_preempt = 0;
+static SOCKET pend_fd[64];
+static int pend_n = 0;
+
+static int pump_pending(Model* m, Player* ply);   /* defined with the serve loop */
+static int read_line(SOCKET c, char* out, size_t cap);
+
 /* speak one utterance; returns samples written, sets *steps_out to model calls */
 static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa, int chunk,
                   int halo, int quiet, int64_t* ids, int* steps_out)
@@ -660,6 +718,10 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
     if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n);
     if (!n) fprintf(stderr, "chotu_tts: no phonemes in \"%s\"\n", text);
     for (int i = 0; i < n;) {
+        if (pump_pending(m, ply)) {      /* @stop arrived: abandon this sentence */
+            g_preempt = 1;
+            break;
+        }
         int commit = n - i < chunk ? n - i : chunk;
         int body = n - i < chunk + halo ? n - i : chunk + halo;
         long frames = 0;
@@ -677,12 +739,120 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
     return samples;
 }
 
+/* every *.bin next to the exe is a voice */
+static void list_voices(void)
+{
+    char pat[MAX_PATH * 2];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s*.bin", exe_dir());
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    fprintf(stderr, "[voices]");
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        char* dot = strrchr(fd.cFileName, '.');
+        if (dot) *dot = 0;
+        fprintf(stderr, " %s", fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    fprintf(stderr, "\n");
+}
+
+/* a line starting with '@' is a control command, not something to say */
+static void do_cmd(const char* line, Model* m, Player* ply)
+{
+    const char* a = line + 1;
+    while (*a == ' ') a++;
+    if (!strcmp(a, "voices")) {          /* must precede @voice: "voices" starts with "voice" */
+        list_voices();
+        return;
+    }
+    if (!strncmp(a, "voice", 5)) {
+        const char* name = a + 5;
+        while (*name == ' ') name++;
+        if (!*name) {
+            fprintf(stderr, "[cmd] usage: @voice af_bella  (@voices lists them)\n");
+            return;
+        }
+        char path[MAX_PATH * 2];
+        snprintf(path, sizeof path, "%s%s.bin", exe_dir(), name);
+        if (model_set_voice(m, path)) {
+            model_reset(m);          /* the old voice's KV is no longer valid */
+            fprintf(stderr, "[cmd] voice %s\n", name);
+        } else {
+            fprintf(stderr, "[cmd] no %s.bin next to the exe; try @voices\n", name);
+        }
+        return;
+    }
+    if (!strncmp(a, "rate", 4)) {
+        double r = atof(a + 4);
+        if (r < 0.5 || r > 2.0) {
+            fprintf(stderr, "[cmd] rate must be 0.5 .. 2.0\n");
+            return;
+        }
+        g_rate = r;
+        g_phase = 0.0;
+        fprintf(stderr, "[cmd] rate %.2fx\n", r);
+        return;
+    }
+    if (!strcmp(a, "stop")) {
+        player_stop(ply);
+        g_preempt = 1;                   /* tells the caller to drop what is left */
+        fprintf(stderr, "[cmd] stop\n");
+        return;
+    }
+    fprintf(stderr, "[cmd] unknown: %s  (@voice NAME | @rate R | @stop | @voices)\n", line);
+}
+
+/* Run control connections the moment they arrive, park the rest. Returns 1 if a
+   @stop came through, which means: stop talking now. */
+static int pump_pending(Model* m, Player* ply)
+{
+    if (g_ls == INVALID_SOCKET) return 0;
+    while (pend_n < (int)(sizeof pend_fd / sizeof pend_fd[0])) {
+        fd_set r;
+        FD_ZERO(&r);
+        FD_SET(g_ls, &r);
+        struct timeval tv = {0, 0};
+        if (select(0, &r, NULL, NULL, &tv) <= 0) return 0;
+        SOCKET c = accept(g_ls, NULL, NULL);
+        if (c == INVALID_SOCKET) return 0;
+
+        FD_ZERO(&r);
+        FD_SET(c, &r);
+        if (select(0, &r, NULL, NULL, &tv) <= 0) {   /* nothing yet: park, do not block */
+            pend_fd[pend_n++] = c;
+            continue;
+        }
+        char peek[256];
+        int n = recv(c, peek, sizeof peek - 1, MSG_PEEK);
+        if (n <= 0) {
+            closesocket(c);
+            continue;
+        }
+        peek[n] = 0;
+        if (peek[0] != '@') {
+            pend_fd[pend_n++] = c;                   /* speech: keep it, still unread */
+            continue;
+        }
+        char line[512];
+        g_preempt = 0;
+        if (read_line(c, line, sizeof line) > 0) do_cmd(line, m, ply);
+        int stopped = g_preempt;
+        g_preempt = 0;
+        closesocket(c);
+        if (stopped) return 1;
+    }
+    return 0;
+}
+
 /* a line-oriented feed: every complete line becomes one utterance */
 typedef struct {
     char buf[16384];
     size_t n;
-    int utt;
 } Feed;
+
+static int g_utt;                        /* utterance counter, file scope so it spans clients */
 
 static void feed_byte(Feed* f, int c, Model* m, Wav* wav, Player* ply, int is_ipa, int chunk,
                       int halo, int quiet, int64_t* ids)
@@ -694,13 +864,18 @@ static void feed_byte(Feed* f, int c, Model* m, Wav* wav, Player* ply, int is_ip
     while (f->n && f->buf[f->n - 1] == '\r') f->n--;
     f->buf[f->n] = 0;
     if (!f->n) return;
-    f->utt++;
+    if (f->buf[0] == '@') {              /* control line, not speech */
+        do_cmd(f->buf, m, ply);
+        f->n = 0;
+        return;
+    }
+    g_utt++;
     model_reset(m);
     double lt = now_s();
     int st = 0;
     size_t sm = say(m, wav, ply, f->buf, is_ipa, chunk, halo, quiet, ids, &st);
     if (!quiet)
-        fprintf(stderr, "[utt %d] %s   %.2fs audio  %.0f ms\n", f->utt, f->buf, sm / (double)SR,
+        fprintf(stderr, "[utt %d] %s   %.2fs audio  %.0f ms\n", g_utt, f->buf, sm / (double)SR,
                 (now_s() - lt) * 1000.0);
     fflush(stderr);
     wav_patch(wav);                  /* so a killed daemon still leaves a playable file */
@@ -757,37 +932,59 @@ static SOCKET listen_local(int port)
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);      /* loopback only, not exposed */
     a.sin_port = htons((unsigned short)port);
     if (bind(ls, (struct sockaddr*)&a, sizeof a) == SOCKET_ERROR) die("bind failed (port busy?)");
-    if (listen(ls, 8) == SOCKET_ERROR) die("listen failed");
+    if (listen(ls, SOMAXCONN) == SOCKET_ERROR) die("listen failed");
     fprintf(stderr, "[serve] tcp 127.0.0.1:%d  -- send one sentence per line\n", port);
     fflush(stderr);
     return ls;
+}
+
+/* one client, start to finish */
+static void serve_one(SOCKET c, Model* m, Wav* wav, Player* ply, const char* token, int is_ipa,
+                      int chunk, int halo, int quiet, int64_t* ids)
+{
+    Feed fd = {0};
+    char in[4096];
+    if (token) {                     /* first line must match, else drop the client */
+        char got[512];
+        if (read_line(c, got, sizeof got) < 0 || strcmp(got, token)) {
+            closesocket(c);
+            return;
+        }
+    }
+    for (;;) {
+        int n = recv(c, in, sizeof in, 0);
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) {
+            feed_byte(&fd, in[i], m, wav, ply, is_ipa, chunk, halo, quiet, ids);
+            if (g_preempt) {         /* @stop: the rest of this client is stale */
+                fd.n = 0;
+                closesocket(c);
+                return;
+            }
+        }
+    }
+    if (fd.n)                        /* client sent a last line without a newline */
+        feed_byte(&fd, '\n', m, wav, ply, is_ipa, chunk, halo, quiet, ids);
+    closesocket(c);
 }
 
 /* --serve PORT: speak every line a TCP client on 127.0.0.1 sends */
 static void serve(SOCKET ls, Model* m, Wav* wav, Player* ply, const char* token, int is_ipa,
                   int chunk, int halo, int quiet, int64_t* ids)
 {
-    Feed fd = {0};
-    char in[4096];
+    g_ls = ls;
     for (;;) {
-        SOCKET c = accept(ls, NULL, NULL);
-        if (c == INVALID_SOCKET) continue;
-        if (token) {                     /* first line must match, else drop the client */
-            char got[512];
-            if (read_line(c, got, sizeof got) < 0 || strcmp(got, token)) {
-                closesocket(c);
-                continue;
-            }
+        SOCKET c;
+        if (pend_n > 0) {                        /* parked speech comes first, in order */
+            c = pend_fd[0];
+            memmove(pend_fd, pend_fd + 1, (size_t)(--pend_n) * sizeof(SOCKET));
+        } else {
+            c = accept(ls, NULL, NULL);
+            if (c == INVALID_SOCKET) continue;
         }
-        for (;;) {
-            int n = recv(c, in, sizeof in, 0);
-            if (n <= 0) break;
-            for (int i = 0; i < n; i++)
-                feed_byte(&fd, in[i], m, wav, ply, is_ipa, chunk, halo, quiet, ids);
-        }
-        closesocket(c);
-        if (fd.n)                        /* client sent a last line without a newline */
-            feed_byte(&fd, '\n', m, wav, ply, is_ipa, chunk, halo, quiet, ids);
+        serve_one(c, m, wav, ply, token, is_ipa, chunk, halo, quiet, ids);
+        g_preempt = 0;
+        if (pend_n) fprintf(stderr, "[serve] %d parked client(s)\n", pend_n);
     }
 }
 
@@ -899,7 +1096,12 @@ int main(int argc, char** argv)
     Model m;
     memset(&m, 0, sizeof m);
     model_open(&m, threads);
-    model_set_voice(&m, voice_path);
+    if (!model_set_voice(&m, voice_path)) {
+        fprintf(stderr, "chotu_tts: cannot load voice %s\n", voice_path);
+        list_voices();
+        exit(1);
+    }
+    if (!quiet) list_voices();
 
     Wav wav;
     wav_open(&wav, out);
@@ -925,6 +1127,7 @@ int main(int argc, char** argv)
             size_t len = strlen(buf);
             while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
             if (!len) continue;
+            if (buf[0] == '@') { do_cmd(buf, &m, &ply); continue; }
             ln++;
             model_reset(&m);            /* each line is its own utterance */
             double lt = now_s();

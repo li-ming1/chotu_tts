@@ -54,6 +54,28 @@ chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
       --token S      --serve 时每个连接的第一行必须是 S，否则直接断开
 无文本参数时从 stdin 读（方便管道）
 
+## 音色与控制命令
+
+目录里 8 个音色向量都在（每个 896 B，来自 Kokoro 命名：`af/am` 美式女/男，`bf/bm` 英式女/男）：
+
+| 音色 | 音色 | 音色 | 音色 |
+| --- | --- | --- | --- |
+| `af_heart`（默认） | `af_bella` | `af_nicole` | `am_adam` |
+| `am_fenrir` | `am_michael` | `bf_emma` | `bm_lewis` |
+
+常驻模式下不用重启进程也能切——**以 `@` 开头的行是命令，不是要念的内容**：
+
+```
+@voice am_adam    切音色（下一句生效，已排队的句子跟着换）
+@rate 1.25        语速/音高，1.0 = 原速。（不能低于 3× 实时）
+@stop             立刻停，最多丢一块 ≈150 ms
+@voices           列出可用音色
+```
+
+控制连接和语音连接是**两条不同待遇的路**：控制行到达即刻执行（哪怕正在念长句），
+语音行按到达顺序排队、一句不丢。所以 agent 可以一边说话一边被打断，也可以把十句话
+一口气塞进来，全都念完。
+
 `-p` 是真正的边生成边播：模型一出声就往声卡里塞，不等整句。缓冲区是 3 × 100 ms，
 所以首音延迟 ≈ 模型出第一块的时间 + 100 ms。实测 2.10 s 的句子，`cpu` 仍是 31 ms（模型
 没变慢），`wall` 变成 2.1 s（被声卡拖成实时）——这就是它应该有的样子。
@@ -85,6 +107,29 @@ Python 一行就能发：`socket.create_connection(('127.0.0.1',7788)).sendall(b
    ```powershell
    $b = [Text.Encoding]::UTF8.GetBytes("s3cret`nThe build is green.`n")
    ```
+
+### 一句话说完：`tools/say.ps1`
+
+不用自己拼 socket。**脚本发完立刻返回，声音在后面继续放**；daemon 没起会顺手拉起来
+（只慢那一次）：
+
+```powershell
+.\tools\say.ps1 "The build is green."
+.\tools\say.ps1 -Stop                                 # 打断正在说的
+.\tools\say.ps1 -Voice am_adam -Rate 1.2 "Lower, faster."
+```
+
+实测 warm 路径 **43–47 ms** 从调用到入队（脚本冷启 ~290 ms）。换端口用 `-Port`，
+带 token 用 `-Token`。
+
+### 作为 skill 装给 agent
+
+`skill/chotu-tts/SKILL.md` 是一份可直接放进 `~/.agents/skills/` 的说明：何时该开口、
+怎么一次说完、怎么说停。
+
+```powershell
+Copy-Item -Recurse skill\chotu-tts $HOME\.agents\skills\
+```
 
 **`-f FILE`（备选）** 适合纯批处理脚本，没有 socket 的地方：
 
