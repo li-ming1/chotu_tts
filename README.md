@@ -14,9 +14,13 @@
 ## 快速开始
 
 ```bat
-build.bat                                   :: 或 gcc -O2 -std=c11 -Iinclude -static -o chotu_tts.exe src\chotu_tts.c
+build.bat                                   :: 自动挑 gcc，没有就找 MSVC
 chotu_tts.exe "Hello world, this is Chotu TTS." -o hello.wav
 ```
+
+`build.bat` 的行为：PATH 里有 `gcc` 就用 `gcc -O2 -std=c11 -static`；否则找 MSVC——`cl`
+已在 PATH（开“x64 Native Tools Command Prompt”）、或设了 `%VCVARS%`、或 C/D/E:\Program Files
+下有 `vcvars64.bat`，三条任意一条命中即可。两个工具链编出的 exe 输出逐字节相同。
 
 只有 `chotu_tts.exe` 一个可执行文件 + 下面这些运行时文件，全部放在同一目录：
 
@@ -142,8 +146,9 @@ node 级 profiler（`int8_mm`，30 s 音频）拆出来：
 - 不做文本规整（数字、缩写、标点靠 espeak-ng 自己处理）。
 - 没有实时播放，只写 WAV。要边合成边播，把 `wav_write()` 换成 waveOut/WasAPI 即可，
   状态机不用动。
-- 只在 mingw gcc `-static` 下编译验证过；MSVC 命令行路径在 `build.bat` 里写了一行，
-  但这台机器没装 MSVC，没实测过。32 位没测。
+- gcc（mingw ucrt64）和 MSVC 19.51 都实测通过，两个 exe 的输出逐字节相同（73500 samples
+  完全一致）。gcc `-static` 155 KB、MSVC `/MT` 173 KB，导入表都只有 kernel32 + shell32。
+  32 位没测。
 
 ## 验证
 
@@ -154,6 +159,8 @@ chotu_tts.exe --ipa "həlˈoʊ wˈɜːld" -o _c.wav -q
 python tools\ref.py "həlˈoʊ wˈɜːld" 8 8 _p.wav
 :: 两个 wav 完全相同（14400 samples，maxdiff = 0）
 ```
+
+这套比对是唯一的正确性卡口：gcc 版、MSVC 版、Python 版三方逐字节一致。
 
 `tools/probe.py` 用来观察协议本身：不同 `--chunk/--halo` 下的输出帧数、状态张量形状变化、
 CPU 时间，用来确认上面那些取值不是拍脑袋。
