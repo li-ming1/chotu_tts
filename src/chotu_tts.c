@@ -589,10 +589,10 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
-                   "                     [--chunk 8] [--halo 8] [-j threads] [-q]\n"
+                   "                     [--chunk 32] [--halo 8] [-j threads] [-q]\n"
                    "  --ipa    treat the argument as IPA (skips espeak-ng)\n"
-                   "  --chunk  phonemes committed per model call (8 = config default)\n"
-                   "  --halo   lookahead phonemes of context per call (8 = config default)\n"
+                   "  --chunk  phonemes committed per model call (default 32, config says 8)\n"
+                   "  --halo   lookahead phonemes of context per call (default 8, must be > 0)\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }

@@ -37,7 +37,7 @@ chotu_tts.exe "Hello world, this is Chotu TTS." -o hello.wav
 
 ```
 chotu_tts.exe "text to say" [-o out.wav] [-v af_heart] [--ipa]
-                          [--chunk 8] [--halo 8] [-j threads] [-q]
+                          [--chunk 32] [--halo 8] [-j threads] [-q]
 
   -o, --out      输出 WAV（默认 out.wav，24 kHz / 16 bit / 单声道）
   -v, --voice    音色名，读同目录下的 <name>.bin（默认 af_heart）
@@ -107,9 +107,16 @@ node 级 profiler（`int8_mm`，30 s 音频）拆出来：
 那 ~7 ms 固定开销摊不薄。
 
 改变 chunk 会让波形变化，这不是 bug：vocoder 带 `noise_pos` 噪声状态，不同切分就是
-「同一句话的不同 take」。实测 chunk 32/64 对 8：波形样本相关 0.05（无意义，语音相位极敏感），
-**对齐后对数谱相关 0.84**，时长差 ±0.2%，峰值 65% FS 不削波——是同一个 utterance，不是退化。
-另外模型卡里的 JS 实现本身也是 `commit 4 → 64` 逐步拉满，大 commit 就是它的稳态工作区。
+「同一句话的不同 take」。以「整句一次调用」为基准（对齐后对数谱相关，103 音素的一句话）：
+
+| `--chunk` | 4 | 8 | 16 | 32 | 64 |
+| --- | --- | --- | --- | --- | --- |
+| 与整句 batch 的相关 | 0.908 | **0.878** | 0.920 | 0.908 | 0.909 |
+| 输出帧数 | 1107 | 1112 | 1107 | 1110 | 1107 |
+
+也就是说大 commit 并不比 8 差，**反而是 8 离 batch 最远**，而且 32 还快 2.7 倍。
+峰值都是 62% FS 不削波，RMS 一致（0.080）。另外模型卡里的 JS 实现本身就是
+`commit 4 → 64` 逐步拉满，大 commit 就是它的稳态工作区。
 
 试过、但在这台机器上没用的：
 
