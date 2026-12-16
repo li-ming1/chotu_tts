@@ -368,6 +368,10 @@ typedef struct {
     unsigned char used[PL_BUF];     /* submitted at least once */
 } Player;
 
+static int g_preempt;                 /* @stop: abandon whatever is being said */
+static int pump_pending(void);        /* serve loop; also polled while the driver drains */
+static void player_stop(Player* p);
+
 static int player_open(Player* p)
 {
     WAVEFORMATEX wf;
@@ -383,7 +387,8 @@ static int player_open(Player* p)
         p->hwo = NULL;
         return 0;
     }
-    p->cap = SR / 10;               /* 100 ms */
+    p->cap = SR / 20;               /* 50 ms: bounds how much audio can sit in the driver,
+                                       so @stop loses at most PL_BUF * 50 ms */
     p->mem = xmalloc(p->cap * PL_BUF * sizeof *p->mem);
     for (int i = 0; i < PL_BUF; i++) {
         p->hdr[i].lpData = (LPSTR)(p->mem + (size_t)i * p->cap);
@@ -407,7 +412,17 @@ static void player_flush(Player* p)
 
     h = &p->hdr[p->cur];
     if (p->used[p->cur]) {
-        while (!(h->dwFlags & WHDR_DONE)) Sleep(1);
+        while (!(h->dwFlags & WHDR_DONE)) {
+            /* The driver holds up to PL_BUF buffers; waiting for one to drain is the
+               longest we can go deaf, so poll the control socket here too.  That takes
+               @stop latency from a whole model chunk down to a single buffer. */
+            if (pump_pending()) {
+                g_preempt = 1;
+                player_stop(p);
+                return;
+            }
+            Sleep(1);
+        }
         waveOutUnprepareHeader(p->hwo, h, sizeof *h);
         p->used[p->cur] = 0;
     }
@@ -430,6 +445,7 @@ static void player_stop(Player* p)
 static void player_write(Player* p, const int16_t* s, size_t n)
 {
     while (n) {
+        if (g_preempt) return;          /* @stop already drained the queue: drop the rest */
         size_t room = p->cap - p->fill;
         size_t take = n < room ? n : room;
         memcpy(p->mem + (size_t)p->cur * p->cap + p->fill, s, take * sizeof *s);
@@ -497,7 +513,9 @@ static void model_open(Model* m, const int threads)
     OrtSessionOptions* so = NULL;
     OK(ort->CreateSessionOptions(&so));
     OK(ort->SetIntraOpNumThreads(so, threads));
-    OK(ort->SetSessionGraphOptimizationLevel(so, ORT_ENABLE_ALL));   /* 1 ms graph, worth it */
+    /* ALL packs the weights at load; that is exactly what the ~3 s cold start buys,
+       and BASIC/EXTENDED make both loading and inference slower (measured). */
+    OK(ort->SetSessionGraphOptimizationLevel(so, ORT_ENABLE_ALL));
     OrtStatus* st = ort->CreateSession(g_env, wpath, so, &m->s);
     ort->ReleaseSessionOptions(so);
     if (st) {
@@ -694,11 +712,11 @@ static int is_english(const char* s)
    change voice/rate or stop, but they cannot make the daemon talk.
    g_ls stays invalid outside --serve, which disables all of this. */
 static SOCKET g_ls = INVALID_SOCKET;
-static int g_preempt = 0;
+static Model* g_model;
+static Player* g_ply;
 static SOCKET pend_fd[64];
 static int pend_n = 0;
 
-static int pump_pending(Model* m, Player* ply);   /* defined with the serve loop */
 static int read_line(SOCKET c, char* out, size_t cap);
 
 /* speak one utterance; returns samples written, sets *steps_out to model calls */
@@ -718,7 +736,7 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
     if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n);
     if (!n) fprintf(stderr, "chotu_tts: no phonemes in \"%s\"\n", text);
     for (int i = 0; i < n;) {
-        if (pump_pending(m, ply)) {      /* @stop arrived: abandon this sentence */
+        if (pump_pending()) {            /* @stop arrived: abandon this sentence */
             g_preempt = 1;
             break;
         }
@@ -733,6 +751,7 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
         samples += (size_t)frames * HOP;
         i += commit;
         steps++;
+        if (g_preempt) break;            /* @stop landed while the driver was draining */
     }
     if (!is_ipa) free(ipa);
     if (steps_out) *steps_out = steps;
@@ -804,11 +823,57 @@ static void do_cmd(const char* line, Model* m, Player* ply)
     fprintf(stderr, "[cmd] unknown: %s  (@voice NAME | @rate R | @stop | @voices)\n", line);
 }
 
+/* Look at one client without consuming anything.  Returns 1 if a @stop was
+   applied, -1 if it is a speech client (leave it alone), 0 otherwise; *closed
+   then tells the caller to closesocket(). */
+static int client_poll(SOCKET c, int* closed)
+{
+    *closed = 0;
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(c, &r);
+    struct timeval tv = {0, 0};
+    if (select(0, &r, NULL, NULL, &tv) <= 0) return 0;   /* nothing yet */
+    char peek[256];
+    int n = recv(c, peek, sizeof peek - 1, MSG_PEEK);
+    if (n <= 0) {
+        *closed = 1;
+        return 0;
+    }
+    peek[n] = 0;
+    if (peek[0] != '@') return -1;                       /* speech, still unread */
+    char line[512];
+    g_preempt = 0;
+    if (read_line(c, line, sizeof line) > 0) do_cmd(line, g_model, g_ply);
+    int stopped = g_preempt;
+    g_preempt = 0;
+    *closed = 1;
+    return stopped;
+}
+
 /* Run control connections the moment they arrive, park the rest. Returns 1 if a
    @stop came through, which means: stop talking now. */
-static int pump_pending(Model* m, Player* ply)
+static int pump_pending(void)
 {
     if (g_ls == INVALID_SOCKET) return 0;
+    /* Parked clients are re-checked on every call.  A client that connects and
+       has not written yet lands here during the accept/park path; without this
+       scan its @stop sat unread until the sentence it was meant to cut finished. */
+    for (int i = 0; i < pend_n;) {
+        int closed = 0;
+        int stopped = client_poll(pend_fd[i], &closed);
+        if (stopped) {
+            closesocket(pend_fd[i]);
+            pend_fd[i] = pend_fd[--pend_n];
+            return 1;
+        }
+        if (closed) {
+            closesocket(pend_fd[i]);
+            pend_fd[i] = pend_fd[--pend_n];
+            continue;
+        }
+        i++;
+    }
     while (pend_n < (int)(sizeof pend_fd / sizeof pend_fd[0])) {
         fd_set r;
         FD_ZERO(&r);
@@ -817,31 +882,14 @@ static int pump_pending(Model* m, Player* ply)
         if (select(0, &r, NULL, NULL, &tv) <= 0) return 0;
         SOCKET c = accept(g_ls, NULL, NULL);
         if (c == INVALID_SOCKET) return 0;
-
-        FD_ZERO(&r);
-        FD_SET(c, &r);
-        if (select(0, &r, NULL, NULL, &tv) <= 0) {   /* nothing yet: park, do not block */
-            pend_fd[pend_n++] = c;
-            continue;
-        }
-        char peek[256];
-        int n = recv(c, peek, sizeof peek - 1, MSG_PEEK);
-        if (n <= 0) {
+        int closed = 0;
+        int stopped = client_poll(c, &closed);
+        if (stopped) {
             closesocket(c);
-            continue;
+            return 1;
         }
-        peek[n] = 0;
-        if (peek[0] != '@') {
-            pend_fd[pend_n++] = c;                   /* speech: keep it, still unread */
-            continue;
-        }
-        char line[512];
-        g_preempt = 0;
-        if (read_line(c, line, sizeof line) > 0) do_cmd(line, m, ply);
-        int stopped = g_preempt;
-        g_preempt = 0;
-        closesocket(c);
-        if (stopped) return 1;
+        if (closed) closesocket(c);
+        else pend_fd[pend_n++] = c;                      /* silent: park it */
     }
     return 0;
 }
@@ -880,26 +928,6 @@ static void feed_byte(Feed* f, int c, Model* m, Wav* wav, Player* ply, int is_ip
     fflush(stderr);
     wav_patch(wav);                  /* so a killed daemon still leaves a playable file */
     f->n = 0;
-}
-
-/* -f: tail FILE, speaking every line appended to it; runs until killed */
-static void follow(Model* m, Wav* wav, Player* ply, const char* path, int is_ipa, int chunk,
-                   int halo, int quiet, int64_t* ids)
-{
-    FILE* f = fopen(path, "rb");
-    if (!f) f = fopen(path, "ab");          /* create it if missing */
-    if (!f) die("cannot open --follow file");
-
-    Feed fd = {0};
-    for (;;) {
-        int c = fgetc(f);
-        if (c == EOF) {                      /* EOF is sticky on regular files */
-            clearerr(f);
-            Sleep(30);
-            continue;
-        }
-        feed_byte(&fd, c, m, wav, ply, is_ipa, chunk, halo, quiet, ids);
-    }
 }
 
 /* read one line from a socket; returns its length, or -1 if the peer went away */
@@ -973,6 +1001,8 @@ static void serve(SOCKET ls, Model* m, Wav* wav, Player* ply, const char* token,
                   int chunk, int halo, int quiet, int64_t* ids)
 {
     g_ls = ls;
+    g_model = m;
+    g_ply = ply;
     for (;;) {
         SOCKET c;
         if (pend_n > 0) {                        /* parked speech comes first, in order */
@@ -1038,11 +1068,11 @@ int main(int argc, char** argv)
     const char* text = NULL;
     const char* out = "out.wav";
     const char* voice = "af_heart";
-    int is_ipa = 0, quiet = 0, chunk = CHUNK_DEF, halo = HALO_DEF, threads = 1, play = 0;
+    const int chunk = CHUNK_DEF, halo = HALO_DEF;   /* settled by measurement, not options */
+    int is_ipa = 0, quiet = 0, play = 0;
     int lines = 0;
     int port = 0;
     const char* token = NULL;
-    const char* follow_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -1050,40 +1080,34 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "-v") || !strcmp(a, "--voice")) voice = argv[++i];
         else if (!strcmp(a, "--ipa")) is_ipa = 1;
         else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
-        else if (!strcmp(a, "-j") || !strcmp(a, "--threads")) threads = atoi(argv[++i]);
         else if (!strcmp(a, "-p") || !strcmp(a, "--play")) play = 1;
-        else if (!strcmp(a, "--chunk")) chunk = atoi(argv[++i]);
-        else if (!strcmp(a, "--halo")) halo = atoi(argv[++i]);
         else if (!strcmp(a, "-i") || !strcmp(a, "--stdin-lines")) lines = 1;
-        else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) follow_path = argv[++i];
         else if (!strcmp(a, "--serve")) port = atoi(argv[++i]);
         else if (!strcmp(a, "--token")) token = argv[++i];
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa]\n"
-                   "                     [--chunk 32] [--halo 8] [-j threads] [-p] [-q]\n"
-                   "  --ipa    treat the argument as IPA (skips espeak-ng)\n"
-                   "  -p,--play  play it as it is generated (waveOut), as well as writing -o\n"
-                   "  --chunk  phonemes committed per model call (default 32, config says 8)\n"
-                   "  --halo   lookahead phonemes of context per call (default 8, must be > 0)\n"
-                   "  -i,--stdin-lines  speak one utterance per stdin line, keeping the session\n"
-                   "                   warm: text can be piped in and is spoken as it arrives\n"
-                   "  -f,--follow FILE  speak every line appended to FILE, forever. Start it once\n"
-                   "                   and any agent can talk by appending one line per sentence\n"
-                   "  --serve PORT   listen on 127.0.0.1:PORT and speak every line a client sends\n"
-                   "  --token S      with --serve: the first line of each connection must be S\n"
+            printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa] [-p] [-q]\n"
+                   "       chotu_tts.exe -i                  one utterance per stdin line\n"
+                   "       chotu_tts.exe --serve PORT        resident, speak every line sent\n"
+                   "\n"
+                   "  -o,--out FILE   write a 24 kHz / 16-bit / mono WAV (default out.wav)\n"
+                   "  -v,--voice NAME voice vector read from <NAME>.bin (default af_heart)\n"
+                   "  --ipa           treat the text as IPA, skip espeak-ng\n"
+                   "  -p,--play       play it as it is generated\n"
+                   "  -q,--quiet      only the final one-line summary\n"
+                   "  -i              resident: one utterance per stdin line, until EOF\n"
+                   "  --serve PORT    resident: speak every line a TCP client sends\n"
+                   "  --token S       with --serve: first line of each connection must be S\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }
         else text = a;
     }
-    if (chunk < 1 || halo < 0 || chunk + halo > 512) die("bad --chunk/--halo");
     if (port && (port < 1 || port > 65535)) die("bad --serve port");
     SOCKET ls = port ? listen_local(port) : INVALID_SOCKET;   /* listen while the model loads */
     if (token) fprintf(stderr, "[serve] first line of each connection must be the token\n");
-    if (threads < 1) threads = 1;
 
     char* owned = NULL;
-    if (!lines && !follow_path && !port) {
+    if (!lines && !port) {
         if (!text) text = owned = read_stdin();
         if (!*text) die("empty input");
     }
@@ -1095,7 +1119,8 @@ int main(int argc, char** argv)
 
     Model m;
     memset(&m, 0, sizeof m);
-    model_open(&m, threads);
+    model_open(&m, 1);                 /* 1 thread: the graph is bandwidth-bound, extra
+                                          threads measurably hurt */
     if (!model_set_voice(&m, voice_path)) {
         fprintf(stderr, "chotu_tts: cannot load voice %s\n", voice_path);
         list_voices();
@@ -1118,8 +1143,6 @@ int main(int argc, char** argv)
     size_t total_samples = 0;
     if (port) {
         serve(ls, &m, &wav, &ply, token, is_ipa, chunk, halo, quiet, ids);
-    } else if (follow_path) {
-        follow(&m, &wav, &ply, follow_path, is_ipa, chunk, halo, quiet, ids);
     } else if (lines) {
         char buf[16384];
         int ln = 0;
