@@ -22,6 +22,10 @@
  *   context, returns the audio for the committed phonemes only, and hands back
  *   all vocoder/predictor state.  halo=0 truncates the tail (measured: 209
  *   frames instead of 242 for a 49 phoneme sentence), so keep halo>0.
+ *
+ * Performance: one call costs ~7 ms of fixed state/KV work plus ~0.12 ms per
+ * audio frame, so the whole game is how many phonemes one call commits.  This
+ * tool defaults to 32 (2.7x faster than the config's 8) and --chunk controls it.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +37,12 @@
 
 #define SR          24000          /* config.json: sample_rate */
 #define HOP         300            /* config.json: hop_80hz (80 Hz frame) */
-#define CHUNK_DEF   8              /* config.json: chunk_size_default */
+#define CHUNK_DEF   32             /* config.json: chunk_size_default is 8, but the
+                                    * per-call cost is dominated by the fixed KV
+                                    * concat/slice over the 60/122 frame windows,
+                                    * so 8 pays that 4x more often: 32 is 2.7x
+                                    * faster (measured, see README). Streaming
+                                    * latency at 32 is ~0.6 s of audio. */
 #define HALO_DEF    8              /* config.json: lookahead_halo_phonemes */
 #define MAX_PHON    8192
 
@@ -210,6 +219,31 @@ static int ipa_to_ids(const char* ipa, int64_t* out, int cap)
         p += best;
     }
     return n;
+}
+
+/* ================================ clock ================================ */
+/* GetTickCount64 only has ~15.6 ms resolution, useless for a 5 ms model call.
+ * Wall clock is also unusable for tuning on a loaded desktop, so the benchmark
+ * number is this process's own CPU time (immune to other processes). */
+static double now_s(void)
+{
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER c;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)freq.QuadPart;
+}
+
+static double proc_cpu_s(void)
+{
+    FILETIME c, e, k, u;
+    ULARGE_INTEGER K, U;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0.0;
+    K.LowPart = k.dwLowDateTime;
+    K.HighPart = k.dwHighDateTime;
+    U.LowPart = u.dwLowDateTime;
+    U.HighPart = u.dwHighDateTime;
+    return (double)(K.QuadPart + U.QuadPart) / 1e7;   /* 100 ns ticks */
 }
 
 /* ============================ espeak-ng G2P ============================ */
@@ -589,26 +623,31 @@ int main(int argc, char** argv)
     Wav wav;
     wav_open(&wav, out);
 
-    uint64_t t0 = GetTickCount64();
+    double t0 = now_s(), c0 = proc_cpu_s();
     int n_steps = 0;
+    size_t total_samples = 0;
     for (int i = 0; i < n_ids;) {
         int commit = n_ids - i < chunk ? n_ids - i : chunk;
         int body = n_ids - i < chunk + halo ? n_ids - i : chunk + halo;
         long frames = 0;
+        double ts = now_s();
         model_step(&m, ids + i, commit, body - commit, &wav, &frames);
         if (!quiet)
-            fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames (%.2fs) total=%.2fs\n",
-                    n_steps, commit, body - commit, frames, frames * (double)HOP / SR,
-                    wav.frames / (double)SR);
+            fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames  %6.2f ms\n", n_steps,
+                    commit, body - commit, frames, (now_s() - ts) * 1000.0);
+        total_samples += (size_t)frames * HOP;
         i += commit;
         n_steps++;
     }
-    double sec = wav.frames / (double)SR;
-    double cpu = (GetTickCount64() - t0) / 1000.0;
+    double wall = now_s() - t0;
+    double cpu = proc_cpu_s() - c0;
+    double sec = total_samples / (double)SR;
     wav_close(&wav);
 
-    fprintf(stderr, "[done] %s  %d steps  %.2fs audio  %.0fms cpu  RTF %.3f  speed %.0fx\n", out,
-            n_steps, sec, cpu * 1000.0, cpu > 0 ? cpu / sec : 0.0, cpu > 0 ? sec / cpu : 0.0);
+    if (cpu <= 0.0) cpu = wall;
+    fprintf(stderr,
+            "[done] %s  %d steps  %.2fs audio  %.1fms cpu / %.1fms wall  RTF %.4f  speed %.0fx\n",
+            out, n_steps, sec, cpu * 1000.0, wall * 1000.0, cpu / sec, sec / cpu);
     free(owned);
     free(ids);
     if (!is_ipa) free(ipa);
