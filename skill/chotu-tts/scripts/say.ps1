@@ -33,7 +33,7 @@ $body = ($Text -join ' ').Trim()
 if (-not ($body -or $Stop -or $Voice -or $Rate)) {
     throw 'Use say.ps1 "Hello." or specify -Setup, -Voice, -Rate or -Stop.'
 }
-if ($body -match '[\u0800-\u200F\u2020-\u2025\u2027-\uFFFF]') {
+if ($body -cmatch '[\u0800-\u200F\u2020-\u2025\u2027-\uFFFF]') {
     throw 'English only. Use English text with ordinary punctuation.'
 }
 if ($body -match '(?:^|[.!?]\s+|[\r\n])\s*@') { throw 'A leading @ is reserved for daemon commands.' }

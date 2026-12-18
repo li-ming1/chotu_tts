@@ -86,7 +86,7 @@ class Release(unittest.TestCase):
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = str(reservation.getsockname()[1])
-            result = self.run_script(script, '-Port', port, 'Read this.')
+            result = self.run_script(script, '-Port', port, 'Read this and keep talking.')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'-Setup', result.stderr)
 
