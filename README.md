@@ -18,7 +18,7 @@ Measured on a laptop with a 12th Gen Intel Core i5-1240P running at its 1.7 GHz 
 
 | | |
 | --- | --- |
-| Model parameters | 806,015 |
+| Model parameters | 792,489 (upstream count) |
 | Runtime files | 3 MB: executable 712 KB, weights 2.1 MB, vocabulary and eight voices 8 KB |
 | Resident memory | 16.5 MB |
 | Synthesis | 12x to 17x real time (RTF 0.06 to 0.08) |
@@ -27,6 +27,8 @@ Measured on a laptop with a 12th Gen Intel Core i5-1240P running at its 1.7 GHz 
 | Output | 24 kHz, 16-bit mono |
 
 A 21 second utterance renders in 1.2 seconds of CPU time and a six second sentence in 0.4 seconds. A core that boosts above base clock goes proportionally faster. The runner uses AVX2 when the CPU has it and falls back to scalar code, so an older machine still works and only runs slower. Every run prints its own `[startup]`, `[first]` and `[RTF]` numbers, so you can check these claims on your own hardware.
+
+Upstream reports up to 125x real time for the same weights on its own hardware. That machine boosts far past 1.7 GHz, and this runner widens the int8 weights to int16 pairs, so each frame streams twice the bytes it would with a true int8 kernel. The AVX2 kernels are 6.6x faster than the scalar fallback on identical input, so the speed that is there has been taken.
 
 ## Install the agent skill
 
