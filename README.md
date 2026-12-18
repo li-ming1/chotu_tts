@@ -12,6 +12,22 @@ English | [简体中文](README.zh-CN.md)
 
 Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
 
+## Performance
+
+Measured on a laptop with a 12th Gen Intel Core i5-1240P running at its 1.7 GHz base clock, no GPU.
+
+| | |
+| --- | --- |
+| Model parameters | 806,015 |
+| Runtime files | 3 MB: executable 712 KB, weights 2.1 MB, vocabulary and eight voices 8 KB |
+| Resident memory | 16.5 MB |
+| Synthesis | 12x to 17x real time (RTF 0.06 to 0.08) |
+| Time to first sound | about 230 ms |
+| Startup | under 10 ms |
+| Output | 24 kHz, 16-bit mono |
+
+A 21 second utterance renders in 1.2 seconds of CPU time and a six second sentence in 0.4 seconds. A core that boosts above base clock goes proportionally faster. The runner uses AVX2 when the CPU has it and falls back to scalar code, so an older machine still works and only runs slower. Every run prints its own `[startup]`, `[first]` and `[RTF]` numbers, so you can check these claims on your own hardware.
+
 ## Install the agent skill
 
 Run this where the skill ZIP is. The example uses the current user's `.agents\skills` directory; other clients that support Agent Skills use their own skill directory.
