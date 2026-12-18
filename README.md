@@ -18,7 +18,7 @@ Measured on a laptop with a 12th Gen Intel Core i5-1240P running at its 1.7 GHz 
 
 | | |
 | --- | --- |
-| Model parameters | 792,489 (upstream count) |
+| Model parameters | 806,015, as the shipped `config.json` reports |
 | Runtime files | 3 MB: executable 712 KB, weights 2.1 MB, vocabulary and eight voices 8 KB |
 | Resident memory | 16.5 MB |
 | Synthesis | 12x to 17x real time (RTF 0.06 to 0.08) |
