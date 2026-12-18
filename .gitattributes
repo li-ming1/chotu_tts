@@ -1,0 +1,9 @@
+# Store text as LF in the repository whatever the local checkout uses.
+* text=auto eol=lf
+
+# Preserve the byte identity of upstream assets and license texts.
+*.bin binary
+*.weights binary
+/vocab.json -text
+/config.json -text
+/licenses/*.txt -text

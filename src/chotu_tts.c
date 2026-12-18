@@ -1,19 +1,12 @@
 /* chotu_tts.c -- Chotu-TTS v0.3.4 (streaming, 24 kHz, English) in plain C11.
  *
  * Pipeline:  text --espeak-ng--> IPA --vocab.json--> phoneme ids
- *            ids --onnxruntime--> 24 kHz float audio --+--> WAV
+ *            ids --C engine--> 24 kHz float audio --> WAV or playback
  *
- * Both native deps are loaded with LoadLibrary at runtime, so building needs
- * no import libraries and no .lib files:
- *     onnxruntime.dll  (required)
- *     espeak-ng.dll + espeak-ng-data/ (optional: only for plain-text input,
- *                                      skip with --ipa)
+ * Files next to the executable: model.weights, vocab.json, <voice>.bin.
+ * Plain text also needs espeak-ng.dll and espeak-ng-data/ for G2P.
  *
- * Redistributable layout next to the exe (all of it in this folder):
- *     onnxruntime.dll  chotu_tts_v0_3_int8_mm.onnx  vocab.json  af_heart.bin
- *     espeak-ng.dll  espeak-ng-data\
- *
- * build:  gcc -O2 -std=c11 -o chotu_tts.exe chotu_tts.c
+ * build:  build.bat
  * run  :  chotu_tts.exe "hello world" -o hello.wav
  *         chotu_tts.exe --ipa "həlˈoʊ wˈɜːld" -o hello.wav
  *
@@ -23,30 +16,26 @@
  *   all vocoder/predictor state.  halo=0 truncates the tail (measured: 209
  *   frames instead of 242 for a 49 phoneme sentence), so keep halo>0.
  *
- * Performance: one call costs ~7 ms of fixed state/KV work plus ~0.12 ms per
- * audio frame, so the whole game is how many phonemes one call commits.  This
- * tool defaults to 32 (2.7x faster than the config's 8) and --chunk controls it.
+ * Use --first-chunk for latency and --chunk for subsequent commits.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <wchar.h>
 #include <winsock2.h>          /* must precede windows.h */
 #include <windows.h>
 #include <shellapi.h>
 #include <mmsystem.h>          /* waveOut, for --play */
-#include "onnxruntime_c_api.h"
+#include "engine.h"
 
 #define SR          24000          /* config.json: sample_rate */
 #define HOP         300            /* config.json: hop_80hz (80 Hz frame) */
-#define CHUNK_DEF   32             /* config.json: chunk_size_default is 8, but the
-                                    * per-call cost is dominated by the fixed KV
-                                    * concat/slice over the 60/122 frame windows,
-                                    * so 8 pays that 4x more often: 32 is 2.7x
-                                    * faster (measured, see README). Streaming
-                                    * latency at 32 is ~0.6 s of audio. */
+#define CHUNK_DEF   32
 #define HALO_DEF    8              /* config.json: lookahead_halo_phonemes */
 #define MAX_PHON    8192
+#define MAX_LINE_BYTES (1u << 20)
+static int first_chunk;
 
 static void die(const char* m)
 {
@@ -59,83 +48,31 @@ static void* xmalloc(size_t n)
     if (!p) die("out of memory");
     return p;
 }
-
-/* exe directory with trailing backslash (static buffer) */
-static const char* exe_dir(void)
+static void* xrealloc(void* p, size_t n)
 {
-    static char dir[MAX_PATH] = { 0 };
-    if (!dir[0]) {
-        wchar_t w[MAX_PATH];
-        GetModuleFileNameW(NULL, w, MAX_PATH);
-        char u[MAX_PATH * 2] = { 0 };
-        WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, NULL, NULL);
-        char* s = strrchr(u, '\\');
-        if (s) s[1] = 0;
-        strcpy(dir, u);
-    }
-    return dir;
+    void* q = realloc(p, n ? n : 1);
+    if (!q) die("out of memory");
+    return q;
 }
 
-/* same, prefixed onto a relative name */
-static const char* beside_exe(const char* name)
+/* Resolve the caller's output path first. eSpeak NG opens dictionaries using
+ * narrow fopen, so give it an ASCII relative path inside the runtime directory
+ * even when the parent folder is outside the Windows ANSI code page. */
+static void enter_runtime_dir(const char* output, wchar_t* wav_path)
 {
-    static char buf[MAX_PATH * 2];
-    snprintf(buf, sizeof buf, "%s%s", exe_dir(), name);
-    return buf;
-}
-
-/* ============================ onnxruntime ============================ */
-static const OrtApi* ort = NULL;
-static OrtEnv* g_env = NULL;
-static OrtMemoryInfo* g_mem = NULL;
-
-#define OK(expr)                                                                     \
-    do {                                                                             \
-        OrtStatus* _st = (expr);                                                     \
-        if (_st) {                                                                   \
-            fprintf(stderr, "\n[onnxruntime] %s\n", ort->GetErrorMessage(_st));      \
-            ort->ReleaseStatus(_st);                                                 \
-            exit(1);                                                                 \
-        }                                                                            \
-    } while (0)
-
-static void ort_load(void)
-{
-    HMODULE h = LoadLibraryA(beside_exe("onnxruntime.dll"));
-    if (!h) h = LoadLibraryA("onnxruntime.dll");
-    if (!h) die("cannot load onnxruntime.dll (put it next to the exe)");
-
-    typedef const OrtApiBase*(ORT_API_CALL * GetApiBaseFn)(void);
-    GetApiBaseFn fn = (GetApiBaseFn)(void*)GetProcAddress(h, "OrtGetApiBase");
-    if (!fn) die("onnxruntime.dll has no OrtGetApiBase export");
-
-    const OrtApiBase* base = fn();
-    /* OrtApi only grows with new versions, so an older version still works */
-    static const int versions[] = { ORT_API_VERSION, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11,
-                                    10, 9, 8, 7, 6, 5, 4, 3, 2, 1 };
-    int chosen = 0;
-    for (size_t i = 0; i < sizeof versions / sizeof versions[0] && !ort; i++) {
-        ort = base->GetApi(versions[i]);
-        chosen = versions[i];
+    wchar_t path[MAX_PATH];
+    if (output) {
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, output, -1, path, MAX_PATH))
+            die("invalid or too long WAV path");
+        DWORD len = GetFullPathNameW(path, MAX_PATH, wav_path, NULL);
+        if (!len || len >= MAX_PATH) die("cannot resolve WAV path (check its length)");
     }
-    if (!ort) die("onnxruntime.dll is too old for this header");
-    fprintf(stderr, "[ort] %s (api v%d)\n", base->GetVersionString(), chosen);
-
-    OK(ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "chotu_tts", &g_env));
-    OK(ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &g_mem));
-}
-
-static size_t dtype_size(ONNXTensorElementDataType t)
-{
-    switch (t) {
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: return 4;
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: return 8;
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: return 4;
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: return 1;
-    default: die("unsupported tensor element type in model");
-    }
-    return 0;
+    DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!len || len >= MAX_PATH) die("cannot resolve executable path (check its length)");
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (!slash) die("invalid executable path");
+    slash[1] = 0;
+    if (!SetCurrentDirectoryW(path)) die("cannot enter the runtime directory");
 }
 
 /* ============================== vocab ============================== */
@@ -207,7 +144,10 @@ static int ipa_to_ids(const char* ipa, int64_t* out, int cap)
             if (avail < len) continue;
             for (int i = 0; i < n_vocab; i++) {
                 if (vocab[i].len == len && !memcmp(vocab[i].key, p, (size_t)len)) {
-                    if (n >= cap) die("phoneme sequence too long");
+                    if (n >= cap) {
+                        fprintf(stderr, "chotu_tts: phoneme sequence is too long (limit %d); split the input\n", cap);
+                        return -1;
+                    }
                     out[n++] = vocab[i].id;
                     best = len;
                     break;
@@ -261,11 +201,10 @@ static ttp_t g_ttp;                    /* espeak's init costs ~100 ms and reload
 static void espeak_load(void)
 {
     if (g_ttp) return;
-    HMODULE h = LoadLibraryA(beside_exe("espeak-ng.dll"));
-    if (!h) h = LoadLibraryA("espeak-ng.dll");
+    HMODULE h = LoadLibraryW(L"espeak-ng.dll");
     if (!h)
-        die("cannot load espeak-ng.dll (put espeak-ng.dll + espeak-ng-data\\ next to "
-            "the exe, or pass IPA text directly with --ipa)");
+        die("cannot load espeak-ng.dll (run tools/setup-english.ps1, check the Visual C++ "
+            "x64 runtime, or pass IPA directly with --ipa)");
 
     typedef int(__cdecl * init_t)(int, int, const char*, int);
     typedef int(__cdecl * voice_t)(const char*);
@@ -274,7 +213,7 @@ static void espeak_load(void)
     g_ttp = (ttp_t)(void*)GetProcAddress(h, "espeak_TextToPhonemes");
     if (!ep_init || !ep_voice || !g_ttp) die("espeak-ng.dll is missing expected exports");
 
-    if (ep_init(ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS, 0, beside_exe("espeak-ng-data"), 0) <= 0)
+    if (ep_init(ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS, 0, "espeak-ng-data", 0) <= 0)
         die("espeak_Initialize failed (is espeak-ng-data\\ next to the exe?)");
     if (ep_voice("en-us") != 0) fprintf(stderr, "[espeak] voice en-us unavailable, using default\n");
 }
@@ -312,11 +251,11 @@ typedef struct {
 static void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 
-static void wav_open(Wav* w, const char* path)
+static void wav_open(Wav* w, const wchar_t* path)
 {
-    w->f = fopen(path, "wb");
+    w->f = _wfopen(path, L"wb");
     if (!w->f) {
-        fprintf(stderr, "chotu_tts: cannot write %s\n", path);
+        fprintf(stderr, "chotu_tts: cannot write %ls\n", path);
         exit(1);
     }
     w->frames = 0;
@@ -343,6 +282,7 @@ static void wav_write(Wav* w, const int16_t* s16, size_t n)
 
 static void wav_patch(Wav* w)          /* keep the header valid even if we get killed */
 {
+    if (!w) return;
     uint8_t b[4];
     fflush(w->f);
     put32(b, 36 + w->frames * 2);
@@ -351,7 +291,7 @@ static void wav_patch(Wav* w)          /* keep the header valid even if we get k
     put32(b, w->frames * 2);
     fseek(w->f, 40, SEEK_SET);
     fwrite(b, 1, 4, w->f);
-    fseek(w->f, 44 + (long)w->frames * 2, SEEK_SET);   /* back to the audio end */
+    if (fseek(w->f, 0, SEEK_END) || ferror(w->f)) die("WAV update failed");
 }
 
 static void wav_close(Wav* w)
@@ -364,11 +304,12 @@ static void wav_close(Wav* w)
 /* waveOut with PL_BUF rotating buffers.  A full buffer is handed to the driver
    and we move on; only when we come back around to a buffer that is still
    playing do we wait for it.  So the model runs ahead by PL_BUF * cap samples
-   (~300 ms) and only stalls if the audio device is the real-time bottleneck. */
+   (~150 ms) and only stalls if the audio device is the real-time bottleneck. */
 #define PL_BUF 3
 
 typedef struct {
     HWAVEOUT hwo;
+    HANDLE ready;
     WAVEHDR hdr[PL_BUF];
     int16_t* mem;
     size_t cap;                     /* samples per buffer */
@@ -392,7 +333,10 @@ static int player_open(Player* p)
     wf.wBitsPerSample = 16;
     wf.nBlockAlign = 2;
     wf.nAvgBytesPerSec = SR * 2;
-    if (waveOutOpen(&p->hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+    p->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!p->ready) return 0;
+    if (waveOutOpen(&p->hwo, WAVE_MAPPER, &wf, (DWORD_PTR)p->ready, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        CloseHandle(p->ready);
         p->hwo = NULL;
         return 0;
     }
@@ -430,7 +374,8 @@ static void player_flush(Player* p)
                 player_stop(p);
                 return;
             }
-            Sleep(1);
+            /* Check for control commands during a long buffer, even without a callback. */
+            WaitForSingleObject(p->ready, 10);
         }
         waveOutUnprepareHeader(p->hwo, h, sizeof *h);
         p->used[p->cur] = 0;
@@ -471,11 +416,12 @@ static void player_close(Player* p)
     player_flush(p);                /* the tail, possibly shorter than cap */
     for (int i = 0; i < PL_BUF; i++) {
         if (!p->used[i]) continue;
-        while (!(p->hdr[i].dwFlags & WHDR_DONE)) Sleep(1);
+        while (!(p->hdr[i].dwFlags & WHDR_DONE)) WaitForSingleObject(p->ready, 100);
         waveOutUnprepareHeader(p->hwo, &p->hdr[i], sizeof(WAVEHDR));
         p->used[i] = 0;
     }
     waveOutClose(p->hwo);
+    CloseHandle(p->ready);
     p->hwo = NULL;
     free(p->mem);
     p->mem = NULL;
@@ -483,122 +429,48 @@ static void player_close(Player* p)
 
 /* ============================== model ============================== */
 typedef struct {
-    char name[64];
-    int64_t shape[8];
-    size_t rank;
-    ONNXTensorElementDataType type;
-    size_t elem_size;      /* 4 or 8 */
-    size_t count;          /* elements, with dynamic dims filled in */
-    void* data;
-    OrtValue* val;
-} Slot;
-
-typedef struct {
-    OrtSession* s;
-    size_t n_in, n_out;
-    char** in_names;
-    char** out_names;
-    Slot in[16];
-    Slot st[16];           /* state tensors = inputs 3..12, filled after each run */
+    Eng* engine;
+    void* weights;
+    float voice[224];      /* snapshot into input 1 at the start of each utterance */
+    int16_t* samples;
+    size_t capacity;
+    double inference;
 } Model;
 
-static void model_open(Model* m, const int threads)
+static void model_open(Model* m)
 {
-    if (!ort) ort_load();
-    static const char* candidates[] = { "chotu_tts_v0_3_int8_mm.onnx",
-                                        "chotu_tts_v0_3_int8_all.onnx",
-                                        "chotu_tts_v0_3_fp32.onnx" };
-    const char* file = NULL;
-    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++)
-        if (GetFileAttributesA(beside_exe(candidates[i])) != INVALID_FILE_ATTRIBUTES) {
-            file = candidates[i];
-            break;
-        }
-    if (!file) die("no chotu_tts_v0_3_*.onnx next to the exe");
-
-    wchar_t wpath[MAX_PATH];
-    MultiByteToWideChar(CP_UTF8, 0, beside_exe(file), -1, wpath, MAX_PATH);
-
-    OrtSessionOptions* so = NULL;
-    OK(ort->CreateSessionOptions(&so));
-    OK(ort->SetIntraOpNumThreads(so, threads));
-    /* ALL packs the weights at load; that is exactly what the ~3 s cold start buys,
-       and BASIC/EXTENDED make both loading and inference slower (measured). */
-    OK(ort->SetSessionGraphOptimizationLevel(so, ORT_ENABLE_ALL));
-    OrtStatus* st = ort->CreateSession(g_env, wpath, so, &m->s);
-    ort->ReleaseSessionOptions(so);
-    if (st) {
-        fprintf(stderr, "\n[onnxruntime] %s\n  while loading %s\n", ort->GetErrorMessage(st), file);
-        exit(1);
-    }
-    OK(ort->SessionGetInputCount(m->s, &m->n_in));
-    OK(ort->SessionGetOutputCount(m->s, &m->n_out));
-    if (m->n_in != 12 || m->n_out != 10) {
-        fprintf(stderr, "chotu_tts: model has %zu inputs / %zu outputs, expected 12 / 10\n",
-                m->n_in, m->n_out);
-        exit(1);
-    }
-
-    m->in_names = xmalloc(m->n_in * sizeof(char*));
-    m->out_names = xmalloc(m->n_out * sizeof(char*));
-    OrtAllocator* alloc = NULL;
-    OK(ort->GetAllocatorWithDefaultOptions(&alloc));
-
-    for (size_t i = 0; i < m->n_in; i++) {
-        Slot* s = &m->in[i];
-        OK(ort->SessionGetInputName(m->s, i, alloc, &m->in_names[i]));
-        snprintf(s->name, sizeof s->name, "%s", m->in_names[i]);
-
-        OrtTypeInfo* ti = NULL;
-        const OrtTensorTypeAndShapeInfo* ts = NULL;
-        OK(ort->SessionGetInputTypeInfo(m->s, i, &ti));
-        OK(ort->CastTypeInfoToTensorInfo(ti, &ts));
-        OK(ort->GetDimensionsCount(ts, &s->rank));
-        if (s->rank > 8) die("tensor rank too large");
-        OK(ort->GetDimensions(ts, s->shape, s->rank));
-        OK(ort->GetTensorElementType(ts, &s->type));
-        s->elem_size = dtype_size(s->type);
-        ort->ReleaseTypeInfo(ti);
-
-        size_t count = 1;
-        for (size_t d = 0; d < s->rank; d++) count *= (size_t)s->shape[d];   /* -1 stays 0-ish */
-        s->count = count;   /* 0 for phoneme_chunk (dynamic chunk_len) */
-    }
-    for (size_t i = 0; i < m->n_out; i++) OK(ort->SessionGetOutputName(m->s, i, alloc, &m->out_names[i]));
-
-    if (strcmp(m->in[0].name, "phoneme_chunk") || strcmp(m->in[1].name, "voice_vec") ||
-        strcmp(m->in[2].name, "commit_len"))
-        die("model inputs are not in the expected order");
-    if (strcmp(m->out_names[0], "audio_chunk")) die("model output 0 is not audio_chunk");
-
-    /* voice_vec, commit_len and the 10 state tensors are all statically shaped */
-    for (size_t i = 1; i < m->n_in; i++) {
-        Slot* s = &m->in[i];
-        if (s->count == 0) {
-            fprintf(stderr, "chotu_tts: input %s has a dynamic shape we cannot fill\n", s->name);
-            exit(1);
-        }
-        s->data = xmalloc(s->count * s->elem_size);
-        memset(s->data, 0, s->count * s->elem_size);
-        OK(ort->CreateTensorWithDataAsOrtValue(g_mem, s->data, s->count * s->elem_size, s->shape,
-                                               s->rank, s->type, &s->val));
-        if (i >= 3) m->st[i - 3] = *s;      /* state slot shares the same buffer */
-    }
-    fprintf(stderr, "[ort] %s  (%zu in / %zu out)\n", file, m->n_in, m->n_out);
+    FILE* f = fopen("model.weights", "rb");
+    if (!f) die("cannot open model.weights (run python tools/extract_weights.py)");
+    m->weights = xmalloc(g_weight_size);
+    size_t got = fread(m->weights, 1, g_weight_size, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if (extra != EOF || !(m->engine = eng_open(m->weights, got)))
+        die("invalid model.weights (run python tools/extract_weights.py)");
+    if (eng_bytes(m->engine, g_fed_values[1]) != sizeof m->voice)
+        die("unexpected voice dimensions");
+    fprintf(stderr, "[c] %s, model.weights\n", eng_kernel(m->engine));
 }
 
-/* write the voice vector into input 1; 0 means the file is missing or wrong size */
-static int model_set_voice(Model* m, const char* path)
+/* Snapshot the selected speaker for the next utterance. */
+static int model_set_voice(Model* m, const char* name)
 {
-    FILE* f = fopen(path, "rb");
+    wchar_t path[MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, MAX_PATH - 4))
+        return 0;
+    wcscat(path, L".bin");
+    FILE* f = _wfopen(path, L"rb");
     if (!f) return 0;
-    size_t want = m->in[1].count * m->in[1].elem_size;
-    size_t got = fread(m->in[1].data, 1, want, f);
+    size_t want = sizeof m->voice;
+    float data[224];
+    size_t got = fread(data, 1, want, f);
+    int extra = fgetc(f);
     fclose(f);
-    if (got != want) {
-        fprintf(stderr, "chotu_tts: voice %s is %zu bytes, model wants %zu\n", path, got, want);
+    if (got != want || extra != EOF) {
+        fprintf(stderr, "chotu_tts: voice %s.bin must be exactly %zu bytes\n", name, want);
         return 0;
     }
+    memcpy(m->voice, data, want);
     return 1;
 }
 
@@ -625,39 +497,38 @@ static size_t resample(const int16_t* in, size_t n, int16_t* out)
     return on;
 }
 
-/* audio for `commit` phonemes; `halo` extra phonemes give the model right context */
-static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* wav, Player* play,
-                       long* frames_out)
+static size_t native_step(Model* m, const int64_t* ids, int commit, int body, float** pcm)
 {
-    Slot* ph = &m->in[0];
-    Slot* cm = &m->in[2];
-    int body = commit + halo;
+    Eng* e = m->engine;
+    if (!eng_prepare(e, body)) die("invalid phoneme chunk");
+    memcpy(eng_data(e, g_fed_values[0]), ids, body * sizeof *ids);
+    *(int64_t*)eng_data(e, g_fed_values[2]) = commit;
+    double start = now_s();
+    if (!eng_run(e)) die("C inference failed");
+    m->inference += now_s() - start;
+    for (int i = 3; i < 12; i++) {
+        int result = g_outputs[i - 2];
+        int bytes = eng_bytes(e, result);
+        if (bytes != eng_bytes(e, g_fed_values[i])) die("unexpected C state size");
+        memcpy(eng_data(e, g_fed_values[i]), eng_data(e, result), bytes);
+    }
+    *pcm = eng_data(e, g_outputs[0]);
+    return eng_bytes(e, g_outputs[0]) / sizeof(float);
+}
 
-    if (ph->val) { ort->ReleaseValue(ph->val); ph->val = NULL; }
-    free(ph->data);
-    ph->data = xmalloc((size_t)body * sizeof(int64_t));
-    memcpy(ph->data, ids, (size_t)body * sizeof(int64_t));
-    int64_t shape[2] = { 1, body };
-    OK(ort->CreateTensorWithDataAsOrtValue(g_mem, ph->data, (size_t)body * sizeof(int64_t), shape,
-                                           2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &ph->val));
-    ((int64_t*)cm->data)[0] = commit;
-
-    OrtValue* ins[16];
-    OrtValue* outs[16] = { 0 };
-    for (size_t i = 0; i < m->n_in; i++) ins[i] = m->in[i].val;
-    OK(ort->Run(m->s, NULL, (const char* const*)m->in_names, (const OrtValue* const*)ins, m->n_in,
-                (const char* const*)m->out_names, m->n_out, outs));
-
-    /* audio_chunk -> WAV */
-    OrtTensorTypeAndShapeInfo* info = NULL;
-    OK(ort->GetTensorTypeAndShape(outs[0], &info));
-    size_t n = 0;
-    OK(ort->GetTensorShapeElementCount(info, &n));
-    ort->ReleaseTensorTypeAndShapeInfo(info);
+static size_t model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* wav, Player* play,
+                         long* frames_out)
+{
     float* pcm = NULL;
-    OK(ort->GetTensorMutableData(outs[0], (void**)&pcm));
+    size_t n = native_step(m, ids, commit, commit + halo, &pcm);
     /* one float->int16 pass, then every sink sees the same samples */
-    int16_t* s16 = xmalloc(n * sizeof *s16);
+    size_t need = n + (g_rate == 1.0 ? 0 : (size_t)(n / g_rate) + 2);
+    if (need > m->capacity) {
+        free(m->samples);
+        m->capacity = need + need / 4;
+        m->samples = xmalloc(m->capacity * sizeof *m->samples);
+    }
+    int16_t* s16 = m->samples;
     for (size_t i = 0; i < n; i++) {
         float v = pcm[i];
         if (v > 1.0f) v = 1.0f;
@@ -667,49 +538,38 @@ static void model_step(Model* m, const int64_t* ids, int commit, int halo, Wav* 
     int16_t* out = s16;
     size_t on = n;
     if (g_rate != 1.0) {
-        on = (size_t)((double)n / g_rate) + 2;
-        out = xmalloc(on * sizeof *out);
+        out = s16 + n;
         on = resample(s16, n, out);
     }
     if (wav) wav_write(wav, out, on);
     if (play) player_write(play, out, on);
-    if (out != s16) free(out);
-    free(s16);
     *frames_out = (long)(n / HOP);
-
-    /* new_* (outputs 1..10) -> the matching state input buffers */
-    for (size_t j = 0; j < m->n_out - 1; j++) {
-        Slot* s = &m->st[j];
-        OK(ort->GetTensorTypeAndShape(outs[j + 1], &info));
-        size_t cnt = 0;
-        OK(ort->GetTensorShapeElementCount(info, &cnt));
-        ort->ReleaseTensorTypeAndShapeInfo(info);
-        if (cnt != s->count) {
-            fprintf(stderr,
-                    "chotu_tts: state %s changed size (%zu vs %zu) -- model/python mismatch\n",
-                    s->name, cnt, s->count);
-            exit(1);
-        }
-        void* src = NULL;
-        OK(ort->GetTensorMutableData(outs[j + 1], &src));
-        memcpy(s->data, src, cnt * s->elem_size);
-    }
-    for (size_t j = 0; j < m->n_out; j++) ort->ReleaseValue(outs[j]);
+    return on;
 }
 
 /* ================================ main ================================ */
 /* back to the initial condition model_open leaves the state tensors at */
 static void model_reset(Model* m)
 {
-    for (size_t i = 0; i < m->n_in - 3; i++)
-        memset(m->st[i].data, 0, m->st[i].count * m->st[i].elem_size);
+    memcpy(eng_data(m->engine, g_fed_values[1]), m->voice, sizeof m->voice);
+    for (int i = 3; i < 12; i++) eng_zero(m->engine, g_fed_values[i]);
+    g_phase = 0;
+    m->inference = 0;
 }
 
 /* the model is English-only: refuse CJK instead of speaking nonsense */
 static int is_english(const char* s)
 {
-    for (const unsigned char* p = (const unsigned char*)s; *p; p++)
-        if (*p >= 0xE0) return 0;          /* U+0800+: CJK, kana, hangul, emoji */
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        if (*p < 0xE0) continue;
+        /* Common English smart quotes, dashes and ellipsis. */
+        if (p[0] == 0xe2 && p[1] == 0x80 &&
+            ((p[2] >= 0x90 && p[2] <= 0x9f) || p[2] == 0xa6)) {
+            p += 2;
+            continue;
+        }
+        return 0;
+    }
     return 1;
 }
 
@@ -733,6 +593,8 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
                   int halo, int quiet, int64_t* ids, int* steps_out)
 {
     size_t samples = 0;
+    double utterance = now_s();
+    model_reset(m);
     int steps = 0;
     char* ipa;
     if (!is_english(text)) {
@@ -742,6 +604,11 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
     }
     ipa = is_ipa ? (char*)text : text_to_ipa(text);
     int n = ipa_to_ids(ipa, ids, MAX_PHON);
+    if (n < 0) {
+        if (!is_ipa) free(ipa);
+        if (steps_out) *steps_out = 0;
+        return 0;
+    }
     if (!quiet) fprintf(stderr, "[ipa] %s\n[ids] %d phonemes\n", ipa, n);
     if (!n) fprintf(stderr, "chotu_tts: no phonemes in \"%s\"\n", text);
     for (int i = 0; i < n;) {
@@ -749,19 +616,23 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
             g_preempt = 1;
             break;
         }
-        int commit = n - i < chunk ? n - i : chunk;
-        int body = n - i < chunk + halo ? n - i : chunk + halo;
+        int limit = steps ? chunk : first_chunk;
+        int commit = n - i < limit ? n - i : limit;
+        int body = n - i < commit + halo ? n - i : commit + halo;
         long frames = 0;
         double ts = now_s();
-        model_step(m, ids + i, commit, body - commit, wav, ply && ply->hwo ? ply : NULL, &frames);
+        samples += model_step(m, ids + i, commit, body - commit, wav, ply && ply->hwo ? ply : NULL, &frames);
+        if (!quiet && !steps)
+            fprintf(stderr, "[first] %.2f ms to PCM\n", (ts - utterance + m->inference) * 1000);
         if (!quiet)
             fprintf(stderr, "[step %2d] in=%2d (+%d halo) out=%ld frames  %6.2f ms\n", steps,
                     commit, body - commit, frames, (now_s() - ts) * 1000.0);
-        samples += (size_t)frames * HOP;
         i += commit;
         steps++;
         if (g_preempt) break;            /* @stop landed while the driver was draining */
     }
+    if (ply && ply->hwo && !g_preempt) player_flush(ply);
+    if (!quiet) fprintf(stderr, "[inference] %.2f ms\n", m->inference * 1000);
     if (!is_ipa) free(ipa);
     if (steps_out) *steps_out = steps;
     return samples;
@@ -770,18 +641,19 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
 /* every *.bin next to the exe is a voice */
 static void list_voices(void)
 {
-    char pat[MAX_PATH * 2];
-    WIN32_FIND_DATAA fd;
-    snprintf(pat, sizeof pat, "%s*.bin", exe_dir());
-    HANDLE h = FindFirstFileA(pat, &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(L"*.bin", &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     fprintf(stderr, "[voices]");
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        char* dot = strrchr(fd.cFileName, '.');
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY || fd.nFileSizeHigh ||
+            fd.nFileSizeLow != 224 * sizeof(float)) continue;
+        wchar_t* dot = wcsrchr(fd.cFileName, L'.');
         if (dot) *dot = 0;
-        fprintf(stderr, " %s", fd.cFileName);
-    } while (FindNextFileA(h, &fd));
+        char name[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL))
+            fprintf(stderr, " %s", name);
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
     fprintf(stderr, "\n");
 }
@@ -802,10 +674,7 @@ static void do_cmd(const char* line, Model* m, Player* ply)
             fprintf(stderr, "[cmd] usage: @voice af_bella  (@voices lists them)\n");
             return;
         }
-        char path[MAX_PATH * 2];
-        snprintf(path, sizeof path, "%s%s.bin", exe_dir(), name);
-        if (model_set_voice(m, path)) {
-            model_reset(m);          /* the old voice's KV is no longer valid */
+        if (model_set_voice(m, name)) {
             fprintf(stderr, "[cmd] voice %s\n", name);
         } else {
             fprintf(stderr, "[cmd] no %s.bin next to the exe; try @voices\n", name);
@@ -814,7 +683,7 @@ static void do_cmd(const char* line, Model* m, Player* ply)
     }
     if (!strncmp(a, "rate", 4)) {
         double r = atof(a + 4);
-        if (r < 0.5 || r > 2.0) {
+        if (!(r >= 0.5 && r <= 2.0)) {
             fprintf(stderr, "[cmd] rate must be 0.5 .. 2.0\n");
             return;
         }
@@ -905,32 +774,77 @@ static int pump_pending(void)
 
 /* a line-oriented feed: every complete line becomes one utterance */
 typedef struct {
-    char buf[16384];
+    char* buf;
     size_t n;
+    size_t cap;
+    int controls_only;
+    int overflow;
 } Feed;
+
+typedef struct {
+    size_t samples;
+    int steps;
+} StreamStats;
+
+static void feed_free(Feed* f)
+{
+    free(f->buf);
+    f->buf = NULL;
+    f->n = f->cap = 0;
+}
+
+static void feed_append(Feed* f, int c)
+{
+    if (f->n + 1 >= MAX_LINE_BYTES) {
+        f->overflow = 1;
+        return;
+    }
+    if (f->n + 1 >= f->cap) {
+        size_t next = f->cap ? f->cap * 2 : 4096;
+        f->buf = xrealloc(f->buf, next);
+        f->cap = next;
+    }
+    f->buf[f->n++] = (char)c;
+}
 
 static int g_utt;                        /* utterance counter, file scope so it spans clients */
 
 static void feed_byte(Feed* f, int c, Model* m, Wav* wav, Player* ply, int is_ipa, int chunk,
-                      int halo, int quiet, int64_t* ids)
+                      int halo, int quiet, int64_t* ids, StreamStats* stats)
 {
     if (c != '\n') {
-        if (f->n < sizeof f->buf - 1) f->buf[f->n++] = (char)c;
+        feed_append(f, c);
         return;
     }
     while (f->n && f->buf[f->n - 1] == '\r') f->n--;
-    f->buf[f->n] = 0;
+    if (f->overflow) {
+        fprintf(stderr, "chotu_tts: input line exceeds %u bytes; skipped\n",
+                (unsigned)(MAX_LINE_BYTES - 1));
+        f->n = 0;
+        f->overflow = 0;
+        return;
+    }
     if (!f->n) return;
+    f->buf[f->n] = 0;
+    if (f->controls_only && f->buf[0] != '@') {
+        fprintf(stderr, "[serve] token required for speech connections\n");
+        f->n = 0;
+        return;
+    }
     if (f->buf[0] == '@') {              /* control line, not speech */
         do_cmd(f->buf, m, ply);
         f->n = 0;
         return;
     }
     g_utt++;
-    model_reset(m);
     double lt = now_s();
     int st = 0;
+    g_preempt = 0;
     size_t sm = say(m, wav, ply, f->buf, is_ipa, chunk, halo, quiet, ids, &st);
+    if (stats) {
+        stats->samples += sm;
+        stats->steps += st;
+    }
     if (!quiet)
         fprintf(stderr, "[utt %d] %s   %.2fs audio  %.0f ms\n", g_utt, f->buf, sm / (double)SR,
                 (now_s() - lt) * 1000.0);
@@ -943,15 +857,17 @@ static void feed_byte(Feed* f, int c, Model* m, Wav* wav, Player* ply, int is_ip
 static int read_line(SOCKET c, char* out, size_t cap)
 {
     size_t n = 0;
+    int overflow = 0;
     for (;;) {
         char ch;
         if (recv(c, &ch, 1, 0) <= 0) return -1;
         if (ch == '\n') {
             while (n && out[n - 1] == '\r') n--;
             out[n] = 0;
-            return (int)n;
+            return overflow ? -2 : (int)n;
         }
         if (n < cap - 1) out[n++] = ch;
+        else overflow = 1;
     }
 }
 
@@ -981,28 +897,43 @@ static void serve_one(SOCKET c, Model* m, Wav* wav, Player* ply, const char* tok
 {
     Feed fd = {0};
     char in[4096];
-    if (token) {                     /* first line must match, else drop the client */
+    if (token) {                     /* a control line may bypass the token */
         char got[512];
-        if (read_line(c, got, sizeof got) < 0 || strcmp(got, token)) {
+        int first = read_line(c, got, sizeof got);
+        if (first < 0 || (first == -2) ||
+            (strcmp(got, token) && got[0] != '@')) {
+            if (first == -2) fprintf(stderr, "[serve] token line too long\n");
             closesocket(c);
+            feed_free(&fd);
             return;
+        }
+        if (strcmp(got, token)) {
+            fd.controls_only = 1;
+            do_cmd(got, m, ply);
+            if (g_preempt) {
+                closesocket(c);
+                feed_free(&fd);
+                return;
+            }
         }
     }
     for (;;) {
         int n = recv(c, in, sizeof in, 0);
         if (n <= 0) break;
         for (int i = 0; i < n; i++) {
-            feed_byte(&fd, in[i], m, wav, ply, is_ipa, chunk, halo, quiet, ids);
+            feed_byte(&fd, in[i], m, wav, ply, is_ipa, chunk, halo, quiet, ids, NULL);
             if (g_preempt) {         /* @stop: the rest of this client is stale */
                 fd.n = 0;
                 closesocket(c);
+                feed_free(&fd);
                 return;
             }
         }
     }
     if (fd.n)                        /* client sent a last line without a newline */
-        feed_byte(&fd, '\n', m, wav, ply, is_ipa, chunk, halo, quiet, ids);
+        feed_byte(&fd, '\n', m, wav, ply, is_ipa, chunk, halo, quiet, ids, NULL);
     closesocket(c);
+    feed_free(&fd);
 }
 
 /* --serve PORT: speak every line a TCP client on 127.0.0.1 sends */
@@ -1064,20 +995,33 @@ static char** utf8_argv(int* argc)
     return a;
 }
 
-/* ORT spends ~130 ms building kernels during the first Run of a session.  Pay it
-   here, at startup, instead of in front of a listener waiting for the first word. */
-static void model_warm(Model* m)
+/* Preheat resident sessions only. */
+static void model_warm(Model* m, int is_ipa)
 {
-    char* ipa = text_to_ipa("warm up");   /* espeak loads its dictionary on first use */
-    free(ipa);
+    if (!is_ipa) free(text_to_ipa("warm up"));
     int64_t ids[1] = {4};              /* ".": always in the vocab */
     long frames = 0;
-    model_step(m, ids, 1, 0, NULL, NULL, &frames);
     model_reset(m);
+    model_step(m, ids, 1, 0, NULL, NULL, &frames);
+}
+
+static const char* argument(int argc, char** argv, int* i)
+{
+    if (++*i >= argc || !*argv[*i]) die("missing option value");
+    return argv[*i];
+}
+
+static int parse_number(const char* value, int low, int high)
+{
+    char* end;
+    long number = strtol(value, &end, 10);
+    if (*end || number < low || number > high) die("option outside supported range");
+    return (int)number;
 }
 
 int main(int argc, char** argv)
 {
+    double started = now_s();
     {
         int n2 = 0;
         char** a2 = utf8_argv(&n2);
@@ -1087,9 +1031,9 @@ int main(int argc, char** argv)
         }
     }
     const char* text = NULL;
-    const char* out = "out.wav";
+    const char* out = NULL;
     const char* voice = "af_heart";
-    const int chunk = CHUNK_DEF, halo = HALO_DEF;   /* settled by measurement, not options */
+    int chunk = CHUNK_DEF, halo = HALO_DEF;
     int is_ipa = 0, quiet = 0, play = 0;
     int lines = 0;
     int port = 0;
@@ -1097,60 +1041,68 @@ int main(int argc, char** argv)
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
-        if (!strcmp(a, "-o") || !strcmp(a, "--out")) out = argv[++i];
-        else if (!strcmp(a, "-v") || !strcmp(a, "--voice")) voice = argv[++i];
+        if (!strcmp(a, "-o") || !strcmp(a, "--out")) out = argument(argc, argv, &i);
+        else if (!strcmp(a, "-v") || !strcmp(a, "--voice")) voice = argument(argc, argv, &i);
+        else if (!strcmp(a, "--chunk")) chunk = parse_number(argument(argc, argv, &i), 1, 128);
+        else if (!strcmp(a, "--first-chunk")) first_chunk = parse_number(argument(argc, argv, &i), 1, 128);
+        else if (!strcmp(a, "--halo")) halo = parse_number(argument(argc, argv, &i), 0, 32);
         else if (!strcmp(a, "--ipa")) is_ipa = 1;
         else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
         else if (!strcmp(a, "-p") || !strcmp(a, "--play")) play = 1;
         else if (!strcmp(a, "-i") || !strcmp(a, "--stdin-lines")) lines = 1;
-        else if (!strcmp(a, "--serve")) port = atoi(argv[++i]);
-        else if (!strcmp(a, "--token")) token = argv[++i];
+        else if (!strcmp(a, "--serve")) port = parse_number(argument(argc, argv, &i), 1, 65535);
+        else if (!strcmp(a, "--token")) token = argument(argc, argv, &i);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa] [-p] [-q]\n"
                    "       chotu_tts.exe -i                  one utterance per stdin line\n"
                    "       chotu_tts.exe --serve PORT        resident, speak every line sent\n"
                    "\n"
-                   "  -o,--out FILE   write a 24 kHz / 16-bit / mono WAV (default out.wav)\n"
+                   "  -o,--out FILE   24 kHz mono WAV (default out.wav, optional for resident playback and --serve)\n"
+                   "  --chunk N       commit 1..128 phonemes (32)\n"
+                   "  --first-chunk N first commit (up to 8 for playback/server, else chunk)\n"
+                   "  --halo N        lookahead 0..32 (8)\n"
                    "  -v,--voice NAME voice vector read from <NAME>.bin (default af_heart)\n"
                    "  --ipa           treat the text as IPA, skip espeak-ng\n"
                    "  -p,--play       play it as it is generated\n"
                    "  -q,--quiet      only the final one-line summary\n"
                    "  -i              resident: one utterance per stdin line, until EOF\n"
                    "  --serve PORT    resident: speak every line a TCP client sends\n"
-                   "  --token S       with --serve: first line of each connection must be S\n"
+                   "  --token S       with --serve: first line of speech connections (controls are open)\n"
                    "no text argument: text is read from stdin\n");
             return 0;
         }
+        else if (*a == '-' || text) die("unexpected argument (see --help)");
         else text = a;
     }
-    if (port && (port < 1 || port > 65535)) die("bad --serve port");
+    if ((port && lines) || (text && (port || lines))) die("choose one input mode");
+    if (!first_chunk) first_chunk = (port || play) && chunk > 8 ? 8 : chunk;
+    if (!out && !port && !(lines && play)) out = "out.wav";
     SOCKET ls = port ? listen_local(port) : INVALID_SOCKET;   /* listen while the model loads */
-    if (token) fprintf(stderr, "[serve] first line of each connection must be the token\n");
+    if (token) fprintf(stderr, "[serve] speech connections require a token, controls are open\n");
 
     char* owned = NULL;
     if (!lines && !port) {
         if (!text) text = owned = read_stdin();
         if (!*text) die("empty input");
     }
-    char voice_path[MAX_PATH * 2];
-    snprintf(voice_path, sizeof voice_path, "%s%s.bin", exe_dir(), voice);
-
-    vocab_load(beside_exe("vocab.json"));
+    wchar_t wav_path[MAX_PATH];
+    enter_runtime_dir(out, wav_path);
+    vocab_load("vocab.json");
     int64_t* ids = xmalloc(MAX_PHON * sizeof *ids);
 
     Model m;
     memset(&m, 0, sizeof m);
-    model_open(&m, 1);                 /* 1 thread: the graph is bandwidth-bound, extra
-                                          threads measurably hurt */
-    if (!model_set_voice(&m, voice_path)) {
-        fprintf(stderr, "chotu_tts: cannot load voice %s\n", voice_path);
+    model_open(&m);
+    if (!model_set_voice(&m, voice)) {
+        fprintf(stderr, "chotu_tts: cannot load voice %s.bin\n", voice);
         list_voices();
         exit(1);
     }
     if (!quiet) list_voices();
 
-    Wav wav;
-    wav_open(&wav, out);
+    Wav file;
+    Wav* wav = out ? &file : NULL;
+    if (wav) wav_open(wav, wav_path);
 
     Player ply;
     memset(&ply, 0, sizeof ply);
@@ -1159,48 +1111,44 @@ int main(int argc, char** argv)
         play = 0;
     }
 
-    model_warm(&m);
+    if (port || lines) model_warm(&m, is_ipa);
     double t0 = now_s(), c0 = proc_cpu_s();
+    if (!quiet) fprintf(stderr, "[startup] %.2f ms\n", (t0 - started) * 1000);
     int n_steps = 0;
     size_t total_samples = 0;
     if (port) {
-        serve(ls, &m, &wav, &ply, token, is_ipa, chunk, halo, quiet, ids);
+        serve(ls, &m, wav, &ply, token, is_ipa, chunk, halo, quiet, ids);
     } else if (lines) {
-        char buf[16384];
-        int ln = 0;
-        while (fgets(buf, sizeof buf, stdin)) {
-            size_t len = strlen(buf);
-            while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
-            if (!len) continue;
-            if (buf[0] == '@') { do_cmd(buf, &m, &ply); continue; }
-            ln++;
-            model_reset(&m);            /* each line is its own utterance */
-            double lt = now_s();
-            int st = 0;
-            size_t sm = say(&m, &wav, &ply, buf, is_ipa, chunk, halo, quiet, ids, &st);
-            total_samples += sm;
-            n_steps += st;
-            if (!quiet)
-                fprintf(stderr, "[utt %d] %.2fs audio  %.0f ms\n", ln, sm / (double)SR,
-                        (now_s() - lt) * 1000.0);
-            fflush(stderr);
-        }
+        Feed fd = {0};
+        StreamStats stats = {0};
+        int c;
+        while ((c = fgetc(stdin)) != EOF)
+            feed_byte(&fd, c, &m, wav, &ply, is_ipa, chunk, halo, quiet, ids, &stats);
+        if (ferror(stdin)) die("stdin read failed");
+        if (fd.n) feed_byte(&fd, '\n', &m, wav, &ply, is_ipa, chunk, halo, quiet, ids, &stats);
+        feed_free(&fd);
+        total_samples = stats.samples;
+        n_steps = stats.steps;
     } else {
         int st = 0;
-        total_samples = say(&m, &wav, &ply, text, is_ipa, chunk, halo, quiet, ids, &st);
+        total_samples = say(&m, wav, &ply, text, is_ipa, chunk, halo, quiet, ids, &st);
         n_steps = st;
     }
     double wall = now_s() - t0;
     double cpu = proc_cpu_s() - c0;
     double sec = total_samples / (double)SR;
-    wav_close(&wav);
+    if (wav) wav_close(wav);
 
     if (cpu <= 0.0) cpu = wall;
     fprintf(stderr,
             "[done] %s  %d steps  %.2fs audio  %.1fms cpu / %.1fms wall  RTF %.4f  speed %.0fx\n",
-            out, n_steps, sec, cpu * 1000.0, wall * 1000.0, cpu / sec, sec / cpu);
+            out ? out : "playback", n_steps, sec, cpu * 1000.0, wall * 1000.0,
+            sec ? cpu / sec : 0, cpu ? sec / cpu : 0);
     player_close(&ply);                /* let the tail finish instead of cutting it */
     free(owned);
+    free(m.samples);
+    eng_close(m.engine);
+    free(m.weights);
     free(ids);
     return 0;
 }

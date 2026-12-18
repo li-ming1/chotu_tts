@@ -1,0 +1,48 @@
+chotu_tts
+
+The original C runtime, scripts, documentation and Agent Skill are provided
+under the MIT License in LICENSE. Copyright (c) 2026 wuyou.
+
+Chotu-TTS v0.3 by KingNish (2026)
+
+Upstream model and model card, revision 1af3810a58e16ab40b0585a3601f8b1fe97d27fd
+https://huggingface.co/KingNish/Chotu-TTS-v0.3/tree/1af3810a58e16ab40b0585a3601f8b1fe97d27fd
+
+The model repository declares Apache License 2.0. See licenses/Apache-2.0.txt.
+This applies to the upstream content in the source tree and binary packages,
+including the compiled model plan in chotu_tts.exe.
+
+* config.json, vocab.json and the eight 224-float voice vectors are copied
+  from the model repository. The vectors were moved from voices/ to the
+  runtime directory and retain their original filenames and contents.
+* chotu_tts_v0_3_int8_mm.onnx (config revision v0.3.4-s15) is the input to
+  the conversion. SHA-256 of the original ONNX file
+  77ce2894585d9bf7b53cf64314e48957fcd03536ef4614fd1fe9fb14c3f58874
+* Modifications by this project include converting the graph into a static
+  C execution plan (src/model_plan.c), folding constants, fusing operations,
+  and packing the weights into the aligned CHOTU02 format (model.weights).
+  SHA-256 of the converted weights
+  1a87a977d58b01aebf01f836da116d22411b481cad5a807467cdc5c5708d4eb2
+
+Numerical references
+
+The float exponential and logistic coefficients in src/engine.c come from
+Microsoft's ONNX Runtime MLAS (compute.cpp and logistic.cpp). The MIT notice
+is in licenses/ONNXRuntime-MIT.txt.
+https://github.com/microsoft/onnxruntime/tree/main/onnxruntime/core/mlas/lib
+
+The range reduction and polynomial constants for sine and cosine follow
+Eigen's float packet math (Eigen contributors, MPL-2.0). The runtime uses a
+handwritten scalar C implementation. Eigen is a numerical reference.
+https://libeigen.gitlab.io/
+
+Optional English front end (separate download)
+
+eSpeak NG is licensed under GPL-3.0-or-later. The English setup script
+obtains the Windows x64 DLL and English data from the espeakng-loader
+0.2.4 wheel on PyPI and installs them locally. The two distribution ZIPs
+exclude the DLL and data. Redistributing a local installation with these
+files requires addressing the applicable GPL and corresponding source terms.
+https://pypi.org/project/espeakng-loader/0.2.4/
+https://github.com/espeak-ng/espeak-ng#license-information
+https://github.com/espeak-ng/espeak-ng/blob/master/COPYING

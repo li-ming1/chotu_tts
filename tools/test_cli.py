@@ -1,0 +1,102 @@
+"""Black-box checks for the built Windows command. Run from any directory."""
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = ROOT / 'chotu_tts.exe'
+NEEDS_ESPEAK = unittest.skipUnless((ROOT / 'espeak-ng.dll').exists(),
+                                   'run tools/setup-english.ps1 for plain text')
+IPA = 'həlˈoʊ wˈɜːld, ðɪs ɪz ə tˈɛst ʌv sˈɪmpəl spˈiːtʃ.'
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
+
+    def run_cli(self, *args, exe=EXE, lines=''):
+        proc = subprocess.run([exe, *args], input=lines.encode(), cwd=self.folder,
+                              capture_output=True, timeout=45)
+        log = proc.stderr.decode(errors='replace')
+        self.assertEqual(proc.returncode, 0, log)
+        return log
+
+    def test_stream(self):
+        log = self.run_cli('-i', '--ipa', '--first-chunk', '8',
+                           lines=f'@rate 2\n{IPA}\n')
+        self.assertIn('in= 8 (+8 halo)', log)
+        self.assertIn('in=32 (+8 halo)', log)
+        self.assertIn('[startup]', log)
+        self.assertIn('[first]', log)
+        with wave.open(str(self.folder / 'out.wav')) as audio:
+            seconds = audio.getnframes() / audio.getframerate()
+            self.assertIn(f'{seconds:.2f}s audio', log)
+
+    @NEEDS_ESPEAK
+    def test_daemon(self):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            address = sock.getsockname()
+        with subprocess.Popen([EXE, '--serve', str(address[1])], cwd=self.folder,
+                              stderr=subprocess.PIPE) as server:
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        client = socket.create_connection(address, timeout=30)
+                        break
+                    except ConnectionRefusedError:
+                        if time.monotonic() > deadline or server.poll() is not None:
+                            raise
+                        time.sleep(0.05)
+                with client:
+                    client.sendall('“It’s a test”—and this is a longer sentence.\n'.encode())
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b'')
+            finally:
+                server.terminate()
+                log = server.communicate(timeout=10)[1].decode(errors='replace')
+        self.assertFalse((self.folder / 'out.wav').exists())
+        self.assertIn('in= 8 (+8 halo)', log)
+        self.assertIn('[utt 1]', log)
+
+    def test_portable_backend(self):
+        for name in (EXE.name, 'vocab.json', 'af_heart.bin', 'am_adam.bin', 'model.weights'):
+            shutil.copyfile(ROOT / name, self.folder / name)
+        # Repeating a speaker after a change must restart all nine states.
+        args = ['--ipa', '--first-chunk', '8']
+        exe = self.folder / EXE.name
+        self.run_cli(*args, IPA, exe=exe)
+        with wave.open(str(self.folder / 'out.wav')) as audio:
+            first = audio.readframes(audio.getnframes())
+            self.assertEqual(audio.getframerate(), 24000)
+            self.assertTrue(any(first))
+        lines = f'{IPA}\n@voice am_adam\n{IPA}\n@voice af_heart\n{IPA}\n'
+        self.run_cli(*args, '-i', lines=lines, exe=exe)
+        with wave.open(str(self.folder / 'out.wav')) as audio:
+            data = audio.readframes(audio.getnframes())
+        self.assertEqual(data[:len(first)], first)
+        self.assertEqual(data[-len(first):], first)
+        other = data[len(first):-len(first)]
+        self.assertTrue(any(other))
+        self.assertNotEqual(other, first)
+
+    def test_ipa_portable(self):
+        for name in (EXE.name, 'vocab.json', 'af_heart.bin', 'model.weights'):
+            shutil.copyfile(ROOT / name, self.folder / name)
+        (self.folder / 'debug.bin').write_bytes(b'test')
+        log = self.run_cli('--ipa', IPA, exe=self.folder / EXE.name)
+        self.assertNotIn('debug', log)
+        with wave.open(str(self.folder / 'out.wav')) as audio:
+            self.assertEqual(audio.getnframes(), 73200)
+
+
+if __name__ == '__main__':
+    unittest.main()

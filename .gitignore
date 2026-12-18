@@ -1,17 +1,30 @@
 # build output
+/.planning/
+/.release-*/
+/.english-*/
 *.exe
 *.obj
 *.o
 
 # generated audio
 *.wav
+/release/
+*.whl
 
-# model weights and native runtime: downloaded, not source
+# Original model and separately installed text front end
 *.onnx
-onnxruntime.dll
 espeak-ng.dll
 espeak-ng-data/
 
 # python
 __pycache__/
 *.pyc
+
+# Local inference diagnostics
+/_dbg.txt
+/_dump.bin
+/tools/_feed.bin
+/tools/_feed.txt
+/tools/_expect.bin
+/tools/_expect.txt
+/tools/_ref.npz
