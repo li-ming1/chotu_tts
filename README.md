@@ -14,7 +14,7 @@ Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licens
 
 ## Performance
 
-Measured on a laptop with a 12th Gen Intel Core i5-1240P running at its 1.7 GHz base clock, no GPU.
+Measured on a laptop with no GPU, not boosting: one core near its 1.7 GHz base clock. A desktop core that boosts will be proportionally faster.
 
 | | |
 | --- | --- |
