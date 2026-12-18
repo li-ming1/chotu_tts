@@ -1,0 +1,28 @@
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build
+        run: .\build.bat
+
+      - name: Install the English front end
+        run: .\tools\setup-english.ps1
+
+      - name: Test
+        run: python -m unittest tools.test_cli tools.test_real_usage tools.test_release

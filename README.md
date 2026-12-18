@@ -1,18 +1,20 @@
 # chotu_tts
 
-Windows x64 上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-TTS v0.3，可边合成边播放，也能把声音保存为 24 kHz、16 位单声道 WAV。提供八个音色，运行时无需 Python、ONNX Runtime 或云服务。
+Local English text-to-speech for Windows x64. A C11 engine runs Chotu-TTS v0.3 on the CPU, speaking while it synthesizes or writing 24 kHz 16-bit mono WAV files. Eight voices. No Python, no ONNX Runtime and no cloud service at runtime.
 
-| 用途 | 选择 | 入口 |
+English | [简体中文](README.zh-CN.md)
+
+| What you want | Get | Entry point |
 | --- | --- | --- |
-| 让 Agent 开口、换声、调速、打断 | `chotu-tts-skill-win-x64.zip` | `chotu-tts/scripts/say.ps1` |
-| 播放、导出 WAV、接入自己的程序 | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
-| 从源码构建 | 项目根目录 | `.\build.bat` |
+| Let an agent speak, switch voice, change rate, interrupt | `chotu-tts-skill-win-x64.zip` | `chotu-tts/scripts/say.ps1` |
+| Play, export WAV, drive it from your own program | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
+| Build from source | this repository | `.\build.bat` |
 
-两个 ZIP 都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
+Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
 
-## 安装 Agent 技能
+## Install the agent skill
 
-在技能 ZIP 所在目录执行。示例使用当前用户的 `.agents\skills` 目录，其他支持 Agent Skills 的客户端可换成对应的技能目录。
+Run this where the skill ZIP is. The example uses the current user's `.agents\skills` directory; other clients that support Agent Skills use their own skill directory.
 
 ```powershell
 $skills = Join-Path $HOME '.agents\skills'
@@ -22,7 +24,7 @@ $say = Join-Path $skills 'chotu-tts\scripts\say.ps1'
 & $say 'Hello. I can read this aloud for you.'
 ```
 
-让客户端重新加载技能后，可以说「用英文读一下刚才的结论」或「停止朗读」。Agent 从技能目录解析脚本路径，部署时保留完整的 `chotu-tts` 目录。已有本地安装可将环境变量 `CHOTU_TTS` 指向 `chotu_tts.exe` 的绝对路径。[技能说明](skill/chotu-tts/SKILL.md)
+After the client reloads the skill, ask it to "read the last conclusion out loud in English" or "stop talking". The agent resolves the script path from the skill directory, so keep the whole `chotu-tts` folder together when deploying. An existing local install can instead be pointed at with the `CHOTU_TTS` environment variable, set to the absolute path of `chotu_tts.exe`. See the [skill reference](skill/chotu-tts/SKILL.md).
 
 ```powershell
 & $say -Voice am_adam -Rate 1.15 'Your report is ready.'
@@ -30,11 +32,11 @@ $say = Join-Path $skills 'chotu-tts\scripts\say.ps1'
 & $say -Voice af_heart -Rate 1
 ```
 
-脚本按需启动本机常驻进程，发送后立即返回。音色和语速持续生效，`-Rate` 接受 0.5 到 2，音高会随语速变化。默认端口为 `7788`，换端口后每次调用传同一个 `-Port`。脚本成功表示已发送，实际发声取决于服务和默认音频设备。
+The script starts the local resident process on demand and returns as soon as the request is sent. Voice and rate persist between calls, and `-Rate` accepts 0.5 to 2 with pitch following the rate. The default port is `7788`; pass the same `-Port` to every call after changing it. A successful script exit means the request was delivered — the sound still depends on the service and the default audio device.
 
-## 命令行播放和保存
+## Command line: play and save
 
-在解压出的 `chotu-tts-win-x64` 目录执行。第一行只需安装一次。省略 `-p` 可静默导出文件。
+Run this inside the unpacked `chotu-tts-win-x64` directory. Only the first line is needed once. Drop `-p` to write the file silently.
 
 ```powershell
 .\tools\setup-english.ps1
@@ -43,36 +45,36 @@ $say = Join-Path $skills 'chotu-tts\scripts\say.ps1'
 .\chotu_tts.exe --help
 ```
 
-直接传国际音标（`--ipa`）可跳过安装。离线机器可以用 `-Wheel` 指定已下载的 Windows x64 安装文件。如果英文前端提示缺少 `VCRUNTIME140` 或 `MSVCP140`，安装微软的 x64 运行库。[离线安装](docs/QUICKSTART.md) · [Visual C++ 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+Passing IPA directly (`--ipa`) skips the install entirely. An offline machine can point `-Wheel` at an already downloaded Windows x64 wheel. If the English front end reports a missing `VCRUNTIME140` or `MSVCP140`, install Microsoft's x64 runtime. [Offline install (Chinese)](docs/QUICKSTART.md) · [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
 
-| 类别 | 音色名 |
+| Accent | Voices |
 | --- | --- |
-| 美式女声 | `af_heart`（默认）、`af_bella`、`af_nicole` |
-| 美式男声 | `am_adam`、`am_fenrir`、`am_michael` |
-| 英式 | `bf_emma`、`bm_lewis` |
+| American female | `af_heart` (default), `af_bella`, `af_nicole` |
+| American male | `am_adam`, `am_fenrir`, `am_michael` |
+| British | `bf_emma`, `bm_lewis` |
 
-模型只支持英文，含中文、日文、韩文或表情的句子会被跳过。常见弯引号、破折号和省略号可直接使用。
+The model speaks English only. Sentences containing Chinese, Japanese, Korean or emoji are skipped. Curly quotes, dashes and ellipses are fine.
 
-## 批量合成和常驻播放
+## Batch and resident playback
 
-`-i` 从标准输入逐行读取，复用模型，每行重置合成状态。下例将两句话写入同一个 WAV。
+`-i` reads one line at a time from standard input, reusing the model and resetting the synthesis state per line. This writes two sentences into a single WAV.
 
 ```powershell
 'First sentence.', '@voice am_michael', '@rate 1.1', 'Second sentence.' | .\chotu_tts.exe -i -o report.wav
 ```
 
-单次合成和普通 `-i` 默认写 `out.wav`。`-i -p` 和 `--serve` 仅在指定 `-o` 时写文件。常驻模式每行最多 1,048,575 字节，每句最多 8,192 个音素，超限时跳过当前行。
+A single run and plain `-i` write `out.wav` by default. `-i -p` and `--serve` only write a file when `-o` is given. Resident mode accepts at most 1,048,575 bytes per line and 8,192 phonemes per sentence; a line over either limit is skipped.
 
-自己的客户端可用 `.\chotu_tts.exe --serve 7788 -p` 接收 UTF-8 文本。服务监听 `127.0.0.1`，一行一句。`@voice NAME`、`@rate R`、`@stop` 和 `@voices` 为控制命令。播放途中每个控制连接发送一条命令，`@voices` 输出到服务端日志。启用 `--token S` 时语音连接首行须为 `S`，本机控制连接仍可直接发送命令。
+Your own client can feed it with `.\chotu_tts.exe --serve 7788 -p`, which takes UTF-8 text one line per sentence. The service listens on `127.0.0.1`. `@voice NAME`, `@rate R`, `@stop` and `@voices` are control commands; send one command per connection, and `@voices` prints to the server log. With `--token S` the first line of a speech connection must be `S`, while local control connections still accept commands directly.
 
-## 从源码构建
+## Build from source
 
-在项目根目录运行 `.\build.bat`。构建脚本优先使用 MinGW-w64 GCC，也可从已配置的 MSVC x64 开发者终端调用。仓库提供 `src/model_plan.c` 和配套的 `model.weights`，构建后即可运行上面的命令行示例。源码目录也可以用 `.\tools\say.ps1 -Setup` 和 `.\tools\say.ps1 'Hello.'` 试用技能。
+Run `.\build.bat` in the repository root. The script prefers MinGW-w64 GCC and also works from a configured MSVC x64 developer prompt. The repository ships `src/model_plan.c` together with `model.weights`, so the command line examples above work right after building. You can also try the skill from the source tree with `.\tools\say.ps1 -Setup` and `.\tools\say.ps1 'Hello.'`.
 
-开发、回归和发布步骤见 [开发与打包](docs/DEVELOPMENT.md)。在本仓库工作的 Agent 请先读 [AGENTS.md](AGENTS.md)。
+Development, regression and release steps are in [development and packaging (Chinese)](docs/DEVELOPMENT.md). Agents working in this repository should read [AGENTS.md (Chinese)](AGENTS.md) first.
 
-## 许可
+## License
 
-- 原创运行器、脚本、文档和技能采用 MIT。[LICENSE](LICENSE)
-- KingNish 发布的 Chotu-TTS v0.3 采用 Apache-2.0。模型相关文件包含转换后的执行计划、权重、配置、词表和八个音色。[上游模型卡](https://huggingface.co/KingNish/Chotu-TTS-v0.3) · [Apache-2.0](licenses/Apache-2.0.txt)
-- eSpeak NG 采用 GPL-3.0-or-later，由安装脚本单独获取。模型版本、转换说明及数值实现引用见 [NOTICE](NOTICE)。
+- The original runner, scripts, documentation and skill are MIT. [LICENSE](LICENSE)
+- Chotu-TTS v0.3 by KingNish is Apache-2.0. The model files here are the converted execution plan, weights, config, vocabulary and the eight voices. [Upstream model card](https://huggingface.co/KingNish/Chotu-TTS-v0.3) · [Apache-2.0](licenses/Apache-2.0.txt)
+- eSpeak NG is GPL-3.0-or-later and is fetched separately by the install script. Model version, conversion notes and the numerical implementations referenced are in [NOTICE](NOTICE).

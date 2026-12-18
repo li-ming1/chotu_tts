@@ -45,4 +45,4 @@ python tools\test_engine.py --strict
 
 使用刚构建的 EXE 生成 `release/chotu-tts-win-x64.zip`、`release/chotu-tts-skill-win-x64.zip` 和 `release/SHA256SUMS.txt`。每个包另附包内清单。若旧目录含其他文件，用 `-Destination` 选择项目内的新目录。分发这三个输出即可，eSpeak NG 由用户在本机安装。
 
-发布前在新目录按 [README](../README.md) 解压试听，确认英语安装、切声、停止和再次朗读。`.\build.bat clean` 可清除本地构建和测试产物。
+发布前在新目录按 [README](../README.zh-CN.md) 解压试听，确认英语安装、切声、停止和再次朗读。`.\build.bat clean` 可清除本地构建和测试产物。
