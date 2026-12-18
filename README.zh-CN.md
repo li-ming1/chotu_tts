@@ -10,7 +10,7 @@ Windows x64 上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-T
 | 播放、导出 WAV、接入自己的程序 | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
 | 从源码构建 | 项目根目录 | `.\build.bat` |
 
-两个 ZIP 都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
+两个 ZIP 都从 [最新发布](https://github.com/li-ming1/chotu_tts/releases/latest) 下载，都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
 
 ## 性能
 

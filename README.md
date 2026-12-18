@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 | Play, export WAV, drive it from your own program | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
 | Build from source | this repository | `.\build.bat` |
 
-Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
+Download either archive from the [latest release](https://github.com/li-ming1/chotu_tts/releases/latest). Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
 
 ## Performance
 
