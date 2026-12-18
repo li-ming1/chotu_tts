@@ -1,4 +1,5 @@
-/* chotu_tts.c -- Chotu-TTS v0.3.4 (streaming, 24 kHz, English) in plain C11.
+/* chotu_tts.c -- local English TTS in plain C11. Runs the Chotu-TTS v0.3 model
+ * (upstream revision v0.3.4-s15) at 24 kHz, streaming or to a WAV file.
  *
  * Pipeline:  text --espeak-ng--> IPA --vocab.json--> phoneme ids
  *            ids --C engine--> 24 kHz float audio --> WAV or playback
