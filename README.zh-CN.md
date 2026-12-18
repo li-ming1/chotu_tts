@@ -12,6 +12,17 @@ Windows x64 上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-T
 
 两个 ZIP 都从 [最新发布](https://github.com/li-ming1/chotu_tts/releases/latest) 下载，都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
 
+## 从这里开始
+
+CLI 包从下载到出声：
+
+1. 从 [最新发布](https://github.com/li-ming1/chotu_tts/releases/latest) 下载 `chotu-tts-win-x64.zip`。
+2. 解压，在 `chotu-tts-win-x64` 目录里打开 PowerShell。
+3. 执行一次 `.\tools\setup-english.ps1`。它从 PyPI 下载约 9 MB、校验 SHA-256，之后完全离线。
+4. 执行 `.\chotu_tts.exe 'Hello, how are you?' -p -o hello.wav`。
+
+安装到此为止：不用装 Python、不用运行时、不用注册。`-p` 边合成边播放，去掉则只保存 WAV。某一步失败会打印原因和解决办法，`--help` 列出其余参数。
+
 ## 性能
 
 在笔记本上实测：无 GPU，单核跑在 1.7 GHz 基础频率，没有升频。频率更高的桌面级核心会按比例更快。

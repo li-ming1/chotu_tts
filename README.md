@@ -12,6 +12,17 @@ English | [简体中文](README.zh-CN.md)
 
 Download either archive from the [latest release](https://github.com/li-ming1/chotu_tts/releases/latest). Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
 
+## Start here
+
+The CLI package, from download to sound:
+
+1. Download `chotu-tts-win-x64.zip` from the [latest release](https://github.com/li-ming1/chotu_tts/releases/latest).
+2. Unpack it and open PowerShell in the `chotu-tts-win-x64` folder.
+3. Run `.\tools\setup-english.ps1` once. It downloads about 9 MB from PyPI, verifies the SHA-256, and needs no network afterwards.
+4. Run `.\chotu_tts.exe 'Hello, how are you?' -p -o hello.wav`.
+
+That is the whole installation: no Python, no runtime, nothing to register. `-p` plays the audio while it synthesizes; drop it to write the WAV only. A failing step prints the reason and the fix, and `--help` lists the rest.
+
 ## Performance
 
 Measured on a laptop with no GPU, not boosting: one core near its 1.7 GHz base clock. A desktop core that boosts will be proportionally faster.
