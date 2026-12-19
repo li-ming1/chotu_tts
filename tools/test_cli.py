@@ -1,5 +1,6 @@
 """Black-box checks for the built Windows command. Run from any directory."""
 from pathlib import Path
+import os
 import shutil
 import socket
 import subprocess
@@ -21,8 +22,8 @@ class Cli(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name)
 
-    def run_cli(self, *args, exe=EXE, lines=''):
-        proc = subprocess.run([exe, *args], input=lines.encode(), cwd=self.folder,
+    def run_cli(self, *args, exe=EXE, lines='', env=None):
+        proc = subprocess.run([exe, *args], input=lines.encode(), cwd=self.folder, env=env,
                               capture_output=True, timeout=45)
         log = proc.stderr.decode(errors='replace')
         self.assertEqual(proc.returncode, 0, log)
@@ -87,6 +88,18 @@ class Cli(unittest.TestCase):
         other = data[len(first):-len(first)]
         self.assertTrue(any(other))
         self.assertNotEqual(other, first)
+
+    def test_scalar_avx2_parity(self):
+        # Fixed IPA runs two steps (T=32 and T=17) over all model shapes,
+        # including odd tail widths (40, 514, 771) and broadcast elementwise ops.
+        scalar_env = {**os.environ, 'CHOTU_ENGINE_SCALAR': '1'}
+        log = self.run_cli('--ipa', IPA, '-q', env=scalar_env)
+        self.assertIn('[c] scalar', log)
+        expected = (self.folder / 'out.wav').read_bytes()
+        log = self.run_cli('--ipa', IPA, '-q')
+        if '[c] avx2' not in log:
+            self.skipTest('AVX2 not available')
+        self.assertEqual((self.folder / 'out.wav').read_bytes(), expected)
 
     def test_ipa_portable(self):
         for name in (EXE.name, 'vocab.json', 'af_heart.bin', 'model.weights'):
