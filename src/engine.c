@@ -323,6 +323,38 @@ static void k_cmp(Eng* e, const NodeDef* n)
      : op == OP_EQUAL          ? ((AV) == (BV))                           \
                                : ((AV) < (BV)))
 
+    if (op == OP_AND && orank == 2 && va->dtype == DT_BOOL && vb->dtype == DT_BOOL &&
+        sa[1] <= 1 && sb[1] <= 1) {
+        int cols = od[1], c1 = sa[1], c2 = sb[1];
+        for (int r = 0; r < od[0]; r++) {
+            const uint8_t* ar = (const uint8_t*)D(n->in[0]) + (size_t)r * sa[0];
+            const uint8_t* br = (const uint8_t*)D(n->in[1]) + (size_t)r * sb[0];
+            int8_t* orow = O + (size_t)r * cols;
+            if (c1 && c2)
+                for (int c = 0; c < cols; c++) orow[c] = (int8_t)(ar[c] && br[c]);
+            else if (c1)
+                for (int c = 0; c < cols; c++) orow[c] = (int8_t)(ar[c] && br[0]);
+            else if (c2)
+                for (int c = 0; c < cols; c++) orow[c] = (int8_t)(ar[0] && br[c]);
+            else
+                memset(orow, (ar[0] && br[0]) ? 1 : 0, (size_t)cols);
+        }
+        return;
+    }
+    if (orank == 2 && va->dtype == DT_I64 && vb->dtype == DT_I64 &&
+        sa[1] <= 1 && sb[1] <= 1) {
+        int cols = od[1], c1 = sa[1], c2 = sb[1];
+        const int64_t* A64 = (const int64_t*)D(n->in[0]);
+        const int64_t* B64 = (const int64_t*)D(n->in[1]);
+        for (int r = 0; r < od[0]; r++) {
+            const int64_t* ar = A64 + (size_t)r * sa[0];
+            const int64_t* br = B64 + (size_t)r * sb[0];
+            int8_t* orow = O + (size_t)r * cols;
+            for (int c = 0; c < cols; c++)
+                orow[c] = (int8_t)CMP(ar[(size_t)c * c1], br[(size_t)c * c2]);
+        }
+        return;
+    }
     if (nbv == 1) {
         double b = BV(0);
         for (int i = 0; i < no; i++) O[i] = (int8_t)CMP(AV(i), b);
@@ -692,65 +724,44 @@ static AVX2_FN int dot_pairs(const uint8_t* x, int depth, int cols, const int16_
 }
 
 /* Four rows share each weight load.  Integer sums are exact, so this keeps
- * the same result as four calls to dot_pairs. */
+ * the same result as four calls to dot_pairs.  The activation pairs are
+ * packed first so the inner loop can broadcast them with one instruction. */
 static AVX2_FN int dot_pairs4(const uint8_t* x0, const uint8_t* x1,
                              const uint8_t* x2, const uint8_t* x3,
                              int depth, int cols, const int16_t* weights,
                              const int32_t* sums, int zero,
                              int32_t* y0, int32_t* y1, int32_t* y2, int32_t* y3)
 {
+    uint32_t pack[4 * 256];
+    int pairs = depth / 2;
+    const uint8_t* xs[4] = {x0, x1, x2, x3};
+    for (int r = 0; r < 4; r++) {
+        const uint8_t* x = xs[r];
+        uint32_t* xp = pack + r * pairs;
+        for (int t = 0; t < pairs; t++)
+            xp[t] = x[2 * t] | ((uint32_t)x[2 * t + 1] << 16);
+    }
     __m256i z = _mm256_set1_epi32(-zero);
     int j = 0;
-    for (; j + 16 <= cols; j += 16) {
-        __m256i a0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j)));
-        __m256i b0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j + 8)));
-        __m256i a1 = a0, b1 = b0, a2 = a0, b2 = b0, a3 = a0, b3 = b0;
-        for (int k = 0; k < depth; k += 2) {
-            const int16_t* w = weights + k * cols + 2 * j;
-            __m256i lo = _mm256_loadu_si256((const __m256i*)w);
-            __m256i hi = _mm256_loadu_si256((const __m256i*)(w + 16));
-            __m256i p = _mm256_set1_epi32(x0[k] | (x0[k+1] << 16));
-            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p, lo));
-            b0 = _mm256_add_epi32(b0, _mm256_madd_epi16(p, hi));
-            p = _mm256_set1_epi32(x1[k] | (x1[k+1] << 16));
-            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p, lo));
-            b1 = _mm256_add_epi32(b1, _mm256_madd_epi16(p, hi));
-            p = _mm256_set1_epi32(x2[k] | (x2[k+1] << 16));
-            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(p, lo));
-            b2 = _mm256_add_epi32(b2, _mm256_madd_epi16(p, hi));
-            p = _mm256_set1_epi32(x3[k] | (x3[k+1] << 16));
-            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(p, lo));
-            b3 = _mm256_add_epi32(b3, _mm256_madd_epi16(p, hi));
-        }
-        _mm256_storeu_si256((__m256i*)(y0 + j), a0);
-        _mm256_storeu_si256((__m256i*)(y0 + j + 8), b0);
-        _mm256_storeu_si256((__m256i*)(y1 + j), a1);
-        _mm256_storeu_si256((__m256i*)(y1 + j + 8), b1);
-        _mm256_storeu_si256((__m256i*)(y2 + j), a2);
-        _mm256_storeu_si256((__m256i*)(y2 + j + 8), b2);
-        _mm256_storeu_si256((__m256i*)(y3 + j), a3);
-        _mm256_storeu_si256((__m256i*)(y3 + j + 8), b3);
-    }
-    if (j + 8 <= cols) {
+    for (; j + 8 <= cols; j += 8) {
         __m256i a0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j)));
         __m256i a1 = a0, a2 = a0, a3 = a0;
-        for (int k = 0; k < depth; k += 2) {
-            const int16_t* w = weights + k * cols + 2 * j;
+        const int16_t* w = weights + 2 * j;
+        for (int t = 0; t < pairs; t++, w += 2 * cols) {
             __m256i wv = _mm256_loadu_si256((const __m256i*)w);
-            __m256i p = _mm256_set1_epi32(x0[k] | (x0[k+1] << 16));
+            __m256i p = _mm256_set1_epi32(pack[t]);
             a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p, wv));
-            p = _mm256_set1_epi32(x1[k] | (x1[k+1] << 16));
+            p = _mm256_set1_epi32(pack[pairs + t]);
             a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p, wv));
-            p = _mm256_set1_epi32(x2[k] | (x2[k+1] << 16));
+            p = _mm256_set1_epi32(pack[2 * pairs + t]);
             a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(p, wv));
-            p = _mm256_set1_epi32(x3[k] | (x3[k+1] << 16));
+            p = _mm256_set1_epi32(pack[3 * pairs + t]);
             a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(p, wv));
         }
         _mm256_storeu_si256((__m256i*)(y0 + j), a0);
         _mm256_storeu_si256((__m256i*)(y1 + j), a1);
         _mm256_storeu_si256((__m256i*)(y2 + j), a2);
         _mm256_storeu_si256((__m256i*)(y3 + j), a3);
-        j += 8;
     }
     return j;
 }
@@ -859,7 +870,7 @@ static void k_matmuli(Eng* e, const NodeDef* n, const float* bias, float scale)
 
     for (int i = 0; i < rows; ) {
 #ifdef AVX2_FN
-        if (e->avx2 && i + 4 <= rows) {
+        if (e->avx2 && depth <= 512 && i + 4 <= rows) {
             int32_t* y0 = bias ? scratch[0] : output + i * cols;
             int32_t* y1 = bias ? scratch[1] : output + (i + 1) * cols;
             int32_t* y2 = bias ? scratch[2] : output + (i + 2) * cols;
@@ -1000,6 +1011,39 @@ static float sum8(const float* s)
     return even + odd;
 }
 
+#ifdef AVX2_FN
+static AVX2_FN void ln_squares8(const float* x, float mean, float* sq, int inner)
+{
+    __m256 m = _mm256_set1_ps(mean);
+    __m256 acc = _mm256_loadu_ps(sq);
+    int i = 0;
+    for (; i + 8 <= inner; i += 8) {
+        __m256 t = _mm256_sub_ps(_mm256_loadu_ps(x + i), m);
+        acc = _mm256_fmadd_ps(t, t, acc);
+    }
+    _mm256_storeu_ps(sq, acc);
+    for (; i < inner; i++) {
+        float t = x[i] - mean;
+        sq[i % 8] = fmaf(t, t, sq[i % 8]);
+    }
+}
+
+static AVX2_FN void ln_norm8(const float* x, const float* S, const float* B,
+                             float mean, float inv, float* y, int inner)
+{
+    __m256 m = _mm256_set1_ps(mean), iv = _mm256_set1_ps(inv);
+    __m256 zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= inner; i += 8) {
+        __m256 t = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), m), iv);
+        __m256 b = B ? _mm256_loadu_ps(B + i) : zero;
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(t, _mm256_loadu_ps(S + i), b));
+    }
+    for (; i < inner; i++)
+        y[i] = fmaf((x[i] - mean) * inv, S[i], B ? B[i] : 0.0f);
+}
+#endif
+
 static void k_layernorm(Eng* e, const NodeDef* n)
 {
     const ValueDef* vx = &e->values[n->in[0]];
@@ -1022,12 +1066,22 @@ static void k_layernorm(Eng* e, const NodeDef* n)
         for (int i = 0; i < inner; i++) sum += x[i];
         float mean = (float)(sum / inner);
         float squares[8] = {0};
+#ifdef AVX2_FN
+        if (e->avx2) ln_squares8(x, mean, squares, inner);
+        else
+#endif
         for (int i = 0; i < inner; i++) {
             float t = x[i] - mean;
             squares[i % 8] = fmaf(t, t, squares[i % 8]);
         }
         float var = sum8(squares) / (float)inner;
         float inv = 1.0f / sqrtf(var + eps);
+#ifdef AVX2_FN
+        if (e->avx2) {
+            ln_norm8(x, S, B, mean, inv, y, inner);
+            continue;
+        }
+#endif
         for (int i = 0; i < inner; i++)
             y[i] = fmaf((x[i] - mean) * inv, S[i], B ? B[i] : 0.0f);
     }
@@ -1360,6 +1414,19 @@ static void k_gather(Eng* e, const NodeDef* n)
     const char* Dp = D(n->in[0]);
     char* O = D(n->out[0]);
     size_t run = (size_t)inner * es;
+    if (inner == 1 && es == 4) {
+        const uint32_t* src = (const uint32_t*)Dp;
+        uint32_t* dst = (uint32_t*)O;
+        for (int o = 0; o < outer; o++) {
+            for (int k = 0; k < nk; k++) {
+                int64_t idx = rd_int(vk, D(n->in[1]), k);
+                if (idx < 0) idx += axn;
+                if (idx < 0 || idx >= axn) { e->error = 1; return; }
+                dst[(size_t)o * nk + k] = src[(size_t)o * axn + idx];
+            }
+        }
+        return;
+    }
     for (int o = 0; o < outer; o++) {
         for (int k = 0; k < nk; k++) {
             int64_t idx = rd_int(vk, D(n->in[1]), k);
@@ -1482,6 +1549,15 @@ static void k_where(Eng* e, const NodeDef* n)
     const char* Y = D(n->in[2]);
     char* O = D(n->out[0]);
     int width = vesz(vo);
+    if (width == 4 && vcount(&e->values[n->in[0]]) == no &&
+        vcount(&e->values[n->in[1]]) == 1 && vcount(&e->values[n->in[2]]) == 1) {
+        uint32_t xv, yv;
+        memcpy(&xv, X, 4);
+        memcpy(&yv, Y, 4);
+        uint32_t* Ov = (uint32_t*)O;
+        for (int k = 0; k < no; k++) Ov[k] = C[k] ? xv : yv;
+        return;
+    }
     int64_t i[6] = {0}, oc = 0, ox = 0, oy = 0;
     for (int k = 0; k < no; k++) {
         memcpy(O + k * width, C[oc] ? X + ox * width : Y + oy * width, width);
@@ -1533,11 +1609,34 @@ static void k_cumsum(Eng* e, const NodeDef* n)
     }
 }
 
+#ifdef AVX2_FN
+static AVX2_FN void cast_i32_f32(const int32_t* a, float* o, int n)
+{
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(o + i, _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(a + i))));
+    for (; i < n; i++) o[i] = (float)a[i];
+}
+#endif
+
 static void k_cast(Eng* e, const NodeDef* n)
 {
     const ValueDef* vi = &e->values[n->in[0]];
     const ValueDef* vo = &e->values[n->out[0]];
     int c = vcount(vi);
+    if (vi->dtype == DT_I32 && vo->dtype == DT_F32) {
+        const int32_t* a = (const int32_t*)D(n->in[0]);
+        float* o = (float*)D(n->out[0]);
+        int i = 0;
+#ifdef AVX2_FN
+        if (e->avx2) {
+            cast_i32_f32(a, o, c);
+            return;
+        }
+#endif
+        for (; i < c; i++) o[i] = (float)a[i];
+        return;
+    }
     for (int i = 0; i < c; i++) {
         double v;
         switch (vi->dtype) {
