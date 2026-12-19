@@ -691,6 +691,70 @@ static AVX2_FN int dot_pairs(const uint8_t* x, int depth, int cols, const int16_
     return j;
 }
 
+/* Four rows share each weight load.  Integer sums are exact, so this keeps
+ * the same result as four calls to dot_pairs. */
+static AVX2_FN int dot_pairs4(const uint8_t* x0, const uint8_t* x1,
+                             const uint8_t* x2, const uint8_t* x3,
+                             int depth, int cols, const int16_t* weights,
+                             const int32_t* sums, int zero,
+                             int32_t* y0, int32_t* y1, int32_t* y2, int32_t* y3)
+{
+    __m256i z = _mm256_set1_epi32(-zero);
+    int j = 0;
+    for (; j + 16 <= cols; j += 16) {
+        __m256i a0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j)));
+        __m256i b0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j + 8)));
+        __m256i a1 = a0, b1 = b0, a2 = a0, b2 = b0, a3 = a0, b3 = b0;
+        for (int k = 0; k < depth; k += 2) {
+            const int16_t* w = weights + k * cols + 2 * j;
+            __m256i lo = _mm256_loadu_si256((const __m256i*)w);
+            __m256i hi = _mm256_loadu_si256((const __m256i*)(w + 16));
+            __m256i p = _mm256_set1_epi32(x0[k] | (x0[k+1] << 16));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p, lo));
+            b0 = _mm256_add_epi32(b0, _mm256_madd_epi16(p, hi));
+            p = _mm256_set1_epi32(x1[k] | (x1[k+1] << 16));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p, lo));
+            b1 = _mm256_add_epi32(b1, _mm256_madd_epi16(p, hi));
+            p = _mm256_set1_epi32(x2[k] | (x2[k+1] << 16));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(p, lo));
+            b2 = _mm256_add_epi32(b2, _mm256_madd_epi16(p, hi));
+            p = _mm256_set1_epi32(x3[k] | (x3[k+1] << 16));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(p, lo));
+            b3 = _mm256_add_epi32(b3, _mm256_madd_epi16(p, hi));
+        }
+        _mm256_storeu_si256((__m256i*)(y0 + j), a0);
+        _mm256_storeu_si256((__m256i*)(y0 + j + 8), b0);
+        _mm256_storeu_si256((__m256i*)(y1 + j), a1);
+        _mm256_storeu_si256((__m256i*)(y1 + j + 8), b1);
+        _mm256_storeu_si256((__m256i*)(y2 + j), a2);
+        _mm256_storeu_si256((__m256i*)(y2 + j + 8), b2);
+        _mm256_storeu_si256((__m256i*)(y3 + j), a3);
+        _mm256_storeu_si256((__m256i*)(y3 + j + 8), b3);
+    }
+    if (j + 8 <= cols) {
+        __m256i a0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j)));
+        __m256i a1 = a0, a2 = a0, a3 = a0;
+        for (int k = 0; k < depth; k += 2) {
+            const int16_t* w = weights + k * cols + 2 * j;
+            __m256i wv = _mm256_loadu_si256((const __m256i*)w);
+            __m256i p = _mm256_set1_epi32(x0[k] | (x0[k+1] << 16));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p, wv));
+            p = _mm256_set1_epi32(x1[k] | (x1[k+1] << 16));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p, wv));
+            p = _mm256_set1_epi32(x2[k] | (x2[k+1] << 16));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(p, wv));
+            p = _mm256_set1_epi32(x3[k] | (x3[k+1] << 16));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(p, wv));
+        }
+        _mm256_storeu_si256((__m256i*)(y0 + j), a0);
+        _mm256_storeu_si256((__m256i*)(y1 + j), a1);
+        _mm256_storeu_si256((__m256i*)(y2 + j), a2);
+        _mm256_storeu_si256((__m256i*)(y3 + j), a3);
+        j += 8;
+    }
+    return j;
+}
+
 /* Keep the k summation order identical to the scalar path. */
 static AVX2_FN int dot_float(const float* x, const float* b, int depth, int cols, float* y)
 {
@@ -716,6 +780,58 @@ static AVX2_FN int dot_float(const float* x, const float* b, int depth, int cols
     return j;
 }
 
+static AVX2_FN int dot_float4(const float* x0, const float* x1, const float* x2, const float* x3,
+                             const float* b, int depth, int cols,
+                             float* y0, float* y1, float* y2, float* y3)
+{
+    int j = 0;
+    for (; j + 16 <= cols; j += 16) {
+        __m256 lo0 = _mm256_setzero_ps(), hi0 = _mm256_setzero_ps();
+        __m256 lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0, lo3 = lo0, hi3 = lo0;
+        for (int k = 0; k < depth; k++) {
+            const float* w = b + k * cols + j;
+            __m256 wl = _mm256_loadu_ps(w), wh = _mm256_loadu_ps(w + 8);
+            __m256 v = _mm256_set1_ps(x0[k]);
+            lo0 = _mm256_fmadd_ps(v, wl, lo0);
+            hi0 = _mm256_fmadd_ps(v, wh, hi0);
+            v = _mm256_set1_ps(x1[k]);
+            lo1 = _mm256_fmadd_ps(v, wl, lo1);
+            hi1 = _mm256_fmadd_ps(v, wh, hi1);
+            v = _mm256_set1_ps(x2[k]);
+            lo2 = _mm256_fmadd_ps(v, wl, lo2);
+            hi2 = _mm256_fmadd_ps(v, wh, hi2);
+            v = _mm256_set1_ps(x3[k]);
+            lo3 = _mm256_fmadd_ps(v, wl, lo3);
+            hi3 = _mm256_fmadd_ps(v, wh, hi3);
+        }
+        _mm256_storeu_ps(y0 + j, lo0);
+        _mm256_storeu_ps(y0 + j + 8, hi0);
+        _mm256_storeu_ps(y1 + j, lo1);
+        _mm256_storeu_ps(y1 + j + 8, hi1);
+        _mm256_storeu_ps(y2 + j, lo2);
+        _mm256_storeu_ps(y2 + j + 8, hi2);
+        _mm256_storeu_ps(y3 + j, lo3);
+        _mm256_storeu_ps(y3 + j + 8, hi3);
+    }
+    if (j + 8 <= cols) {
+        __m256 lo0 = _mm256_setzero_ps(), lo1 = lo0, lo2 = lo0, lo3 = lo0;
+        for (int k = 0; k < depth; k++) {
+            const float* w = b + k * cols + j;
+            __m256 wv = _mm256_loadu_ps(w);
+            lo0 = _mm256_fmadd_ps(_mm256_set1_ps(x0[k]), wv, lo0);
+            lo1 = _mm256_fmadd_ps(_mm256_set1_ps(x1[k]), wv, lo1);
+            lo2 = _mm256_fmadd_ps(_mm256_set1_ps(x2[k]), wv, lo2);
+            lo3 = _mm256_fmadd_ps(_mm256_set1_ps(x3[k]), wv, lo3);
+        }
+        _mm256_storeu_ps(y0 + j, lo0);
+        _mm256_storeu_ps(y1 + j, lo1);
+        _mm256_storeu_ps(y2 + j, lo2);
+        _mm256_storeu_ps(y3 + j, lo3);
+        j += 8;
+    }
+    return j;
+}
+
 #endif
 
 /* The weight blob stores column sums followed by pairs of centered int16
@@ -733,17 +849,48 @@ static void k_matmuli(Eng* e, const NodeDef* n, const float* bias, float scale)
     int zero = *(const uint8_t*)D(n->in[2]);
     /* A fused projection needs only one row of int32 scratch. The widest
      * projection in this model has 1280 columns. */
-    int32_t scratch[1280];
+    int32_t scratch[4][1280];
     int32_t* output = D(n->out[0]);
     float* projected = D(n->out[0]);
-    if (bias && cols > (int)(sizeof scratch / sizeof scratch[0])) {
+    if (bias && cols > (int)(sizeof scratch[0] / sizeof scratch[0][0])) {
         e->error = 1;
         return;
     }
 
-    for (int i = 0; i < rows; i++) {
+    for (int i = 0; i < rows; ) {
+#ifdef AVX2_FN
+        if (e->avx2 && i + 4 <= rows) {
+            int32_t* y0 = bias ? scratch[0] : output + i * cols;
+            int32_t* y1 = bias ? scratch[1] : output + (i + 1) * cols;
+            int32_t* y2 = bias ? scratch[2] : output + (i + 2) * cols;
+            int32_t* y3 = bias ? scratch[3] : output + (i + 3) * cols;
+            int first = dot_pairs4(input + i * depth, input + (i + 1) * depth,
+                                   input + (i + 2) * depth, input + (i + 3) * depth,
+                                   depth, cols, weights, sums, zero, y0, y1, y2, y3);
+            if (first < cols) {
+                int32_t* ys[4] = {y0, y1, y2, y3};
+                for (int r = 0; r < 4; r++) {
+                    const uint8_t* x = input + (i + r) * depth;
+                    int32_t* y = ys[r];
+                    for (int j = first; j < cols; j++) y[j] = -zero * sums[j];
+                    for (int k = 0; k < depth; k += 2) {
+                        const int16_t* w = weights + k * cols;
+                        for (int j = first; j < cols; j++)
+                            y[j] += x[k] * w[2*j] + x[k+1] * w[2*j+1];
+                    }
+                }
+            }
+            if (bias) {
+                for (int r = 0; r < 4; r++)
+                    for (int j = 0; j < cols; j++)
+                        projected[(i + r) * cols + j] = bias[j] + (float)scratch[r][j] * scale;
+            }
+            i += 4;
+            continue;
+        }
+#endif
         const uint8_t* x = input + i * depth;
-        int32_t* y = bias ? scratch : output + i * cols;
+        int32_t* y = bias ? scratch[0] : output + i * cols;
         int first = 0;
 #ifdef AVX2_FN
         if (e->avx2) first = dot_pairs(x, depth, cols, weights, sums, zero, y);
@@ -760,6 +907,7 @@ static void k_matmuli(Eng* e, const NodeDef* n, const float* bias, float scale)
             for (int j = 0; j < cols; j++)
                 projected[i * cols + j] = bias[j] + (float)y[j] * scale;
         }
+        i++;
     }
 }
 
@@ -786,7 +934,38 @@ static void k_matmul(Eng* e, const NodeDef* n)
         float* o = O + (size_t)bi * M * N;
         /* Decoder attention mixes 40 channels in 256-deep panels. */
         int block = N == 40 ? 256 : K;
-        for (int i = 0; i < M; i++) {
+        for (int i = 0; i < M; ) {
+#ifdef AVX2_FN
+            if (e->avx2 && i + 4 <= M) {
+                float tail[4][40];
+                float* ys[4] = {o + i * N, o + (i + 1) * N, o + (i + 2) * N, o + (i + 3) * N};
+                for (int base = 0; base < K; base += block) {
+                    int depth = K - base < block ? K - base : block;
+                    const float* w = b + base * N;
+                    float* dsts[4];
+                    for (int r = 0; r < 4; r++) dsts[r] = base ? tail[r] : ys[r];
+                    int first = dot_float4(a + i * K + base, a + (i + 1) * K + base,
+                                           a + (i + 2) * K + base, a + (i + 3) * K + base,
+                                           w, depth, N, dsts[0], dsts[1], dsts[2], dsts[3]);
+                    if (first < N) {
+                        for (int r = 0; r < 4; r++) {
+                            const float* x = a + (i + r) * K + base;
+                            float* dst = dsts[r];
+                            for (int j = first; j < N; j++) {
+                                float sum = 0.0f;
+                                for (int k = 0; k < depth; k++) sum = fmaf(x[k], w[k*N+j], sum);
+                                dst[j] = sum;
+                            }
+                        }
+                    }
+                    if (base)
+                        for (int r = 0; r < 4; r++)
+                            for (int j = 0; j < N; j++) ys[r][j] += dsts[r][j];
+                }
+                i += 4;
+                continue;
+            }
+#endif
             float tail[40];
             float* y = o + i * N;
             for (int base = 0; base < K; base += block) {
@@ -805,6 +984,7 @@ static void k_matmul(Eng* e, const NodeDef* n)
                 }
                 if (base) for (int j = 0; j < N; j++) y[j] += dst[j];
             }
+            i++;
         }
     }
 }
