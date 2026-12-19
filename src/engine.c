@@ -743,6 +743,36 @@ static AVX2_FN int dot_pairs4(const uint8_t* x0, const uint8_t* x1,
     }
     __m256i z = _mm256_set1_epi32(-zero);
     int j = 0;
+    for (; j + 16 <= cols; j += 16) {
+        __m256i a0l = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j)));
+        __m256i a0h = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j + 8)));
+        __m256i a1l = a0l, a1h = a0h, a2l = a0l, a2h = a0h, a3l = a0l, a3h = a0h;
+        const int16_t* w = weights + 2 * j;
+        for (int t = 0; t < pairs; t++, w += 2 * cols) {
+            __m256i wl = _mm256_loadu_si256((const __m256i*)w);
+            __m256i wh = _mm256_loadu_si256((const __m256i*)(w + 16));
+            __m256i p = _mm256_set1_epi32(pack[t]);
+            a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(p, wl));
+            a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(p, wh));
+            p = _mm256_set1_epi32(pack[pairs + t]);
+            a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(p, wl));
+            a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(p, wh));
+            p = _mm256_set1_epi32(pack[2 * pairs + t]);
+            a2l = _mm256_add_epi32(a2l, _mm256_madd_epi16(p, wl));
+            a2h = _mm256_add_epi32(a2h, _mm256_madd_epi16(p, wh));
+            p = _mm256_set1_epi32(pack[3 * pairs + t]);
+            a3l = _mm256_add_epi32(a3l, _mm256_madd_epi16(p, wl));
+            a3h = _mm256_add_epi32(a3h, _mm256_madd_epi16(p, wh));
+        }
+        _mm256_storeu_si256((__m256i*)(y0 + j), a0l);
+        _mm256_storeu_si256((__m256i*)(y0 + j + 8), a0h);
+        _mm256_storeu_si256((__m256i*)(y1 + j), a1l);
+        _mm256_storeu_si256((__m256i*)(y1 + j + 8), a1h);
+        _mm256_storeu_si256((__m256i*)(y2 + j), a2l);
+        _mm256_storeu_si256((__m256i*)(y2 + j + 8), a2h);
+        _mm256_storeu_si256((__m256i*)(y3 + j), a3l);
+        _mm256_storeu_si256((__m256i*)(y3 + j + 8), a3h);
+    }
     for (; j + 8 <= cols; j += 8) {
         __m256i a0 = _mm256_mullo_epi32(z, _mm256_loadu_si256((const __m256i*)(sums + j)));
         __m256i a1 = a0, a2 = a0, a3 = a0;
@@ -842,6 +872,19 @@ static AVX2_FN int dot_float4(const float* x0, const float* x1, const float* x2,
     }
     return j;
 }
+static AVX2_FN void matmuli_epilogue(const int32_t* src, const float* bias,
+                                   float scale, float* dst, int cols)
+{
+    __m256 s = _mm256_set1_ps(scale);
+    int j = 0;
+    for (; j + 8 <= cols; j += 8) {
+        __m256 v = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(src + j)));
+        v = _mm256_mul_ps(v, s);
+        v = _mm256_add_ps(v, _mm256_loadu_ps(bias + j));
+        _mm256_storeu_ps(dst + j, v);
+    }
+    for (; j < cols; j++) dst[j] = bias[j] + (float)src[j] * scale;
+}
 
 #endif
 
@@ -892,6 +935,13 @@ static void k_matmuli(Eng* e, const NodeDef* n, const float* bias, float scale)
                 }
             }
             if (bias) {
+#ifdef AVX2_FN
+                if (e->avx2) {
+                    for (int r = 0; r < 4; r++)
+                        matmuli_epilogue(scratch[r], bias, scale,
+                                         projected + (size_t)(i + r) * cols, cols);
+                } else
+#endif
                 for (int r = 0; r < 4; r++)
                     for (int j = 0; j < cols; j++)
                         projected[(i + r) * cols + j] = bias[j] + (float)scratch[r][j] * scale;
@@ -915,6 +965,11 @@ static void k_matmuli(Eng* e, const NodeDef* n, const float* bias, float scale)
             }
         }
         if (bias) {
+#ifdef AVX2_FN
+            if (e->avx2) {
+                matmuli_epilogue(y, bias, scale, projected + (size_t)i * cols, cols);
+            } else
+#endif
             for (int j = 0; j < cols; j++)
                 projected[i * cols + j] = bias[j] + (float)y[j] * scale;
         }
@@ -1367,10 +1422,19 @@ static void k_slice(Eng* e, const NodeDef* n)
     slice_limits(e, n, st, sp, od);
     const char* A = D(n->in[0]);
     char* O = D(n->out[0]);
-    /* run copy along the last axis when the step there is 1 */
+    /* Copy full trailing dimensions as one contiguous run. */
     int run = od[R - 1];
     int64_t step_last = sp[R - 1];
     int outer_dims = R - 1;
+    if (step_last == 1 && st[R - 1] == 0 &&
+        od[R - 1] == vi->dims[R - 1]) {
+        while (outer_dims > 0 && sp[outer_dims - 1] == 1 &&
+               st[outer_dims - 1] == 0 &&
+               od[outer_dims - 1] == vi->dims[outer_dims - 1]) {
+            outer_dims--;
+            run *= od[outer_dims];
+        }
+    }
 
     int io[6] = {0};
     int64_t oo = 0;
@@ -1684,6 +1748,18 @@ static void k_cast(Eng* e, const NodeDef* n)
 
 /* ---- reductions ------------------------------------------------------- */
 
+#ifdef AVX2_FN
+static AVX2_FN float reduce_row8(const float* x, int width)
+{
+    __m256 acc = _mm256_setzero_ps();
+    for (int k = 0; k < width; k += 8)
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(x + k));
+    float partial[8];
+    _mm256_storeu_ps(partial, acc);
+    return sum8(partial);
+}
+#endif
+
 static void k_reduce(Eng* e, const NodeDef* n)
 {
     const ValueDef* vx = &e->values[n->in[0]];
@@ -1717,10 +1793,18 @@ static void k_reduce(Eng* e, const NodeDef* n)
         float* y = D(n->out[0]);
         int rows = vcount(vo);
         for (int i = 0; i < rows; i++, x += width) {
-            float partial[8] = {0};
-            for (int k = 0; k < width; k += 8)
-                for (int j = 0; j < 8; j++) partial[j] += x[k+j];
-            float total = sum8(partial);
+            float total;
+#ifdef AVX2_FN
+            if (e->avx2) {
+                total = reduce_row8(x, width);
+            } else
+#endif
+            {
+                float partial[8] = {0};
+                for (int k = 0; k < width; k += 8)
+                    for (int j = 0; j < 8; j++) partial[j] += x[k+j];
+                total = sum8(partial);
+            }
             y[i] = n->op == OP_REDUCEMEAN ? total / width : total;
         }
         return;
