@@ -79,6 +79,45 @@ static void ostrides(const ValueDef* v, int orank, int* st)
 
 /* ---- elementwise ------------------------------------------------------ */
 
+#ifdef AVX2_FN
+static AVX2_FN __m256 arith8(__m256 a, __m256 b, int op)
+{
+    switch (op) {
+    case OP_ADD: return _mm256_add_ps(a, b);
+    case OP_SUB: return _mm256_sub_ps(a, b);
+    case OP_MUL: return _mm256_mul_ps(a, b);
+    default: return _mm256_div_ps(a, b);
+    }
+}
+
+/* One row of elementwise arithmetic; sa/sb are 1 for a contiguous row
+ * or 0 for a broadcast scalar. */
+static AVX2_FN void arith_run(const float* A, int sa, const float* B, int sb,
+                              float* O, int n, int op)
+{
+    int i = 0;
+    if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV) {
+        for (; i + 8 <= n; i += 8) {
+            __m256 a = sa ? _mm256_loadu_ps(A + i) : _mm256_set1_ps(A[0]);
+            __m256 b = sb ? _mm256_loadu_ps(B + i) : _mm256_set1_ps(B[0]);
+            _mm256_storeu_ps(O + i, arith8(a, b, op));
+        }
+    }
+    for (; i < n; i++) {
+        float a = sa ? A[i] : A[0], b = sb ? B[i] : B[0];
+        switch (op) {
+        case OP_ADD: O[i] = a + b; break;
+        case OP_SUB: O[i] = a - b; break;
+        case OP_MUL: O[i] = a * b; break;
+        case OP_DIV: O[i] = a / b; break;
+        case OP_POW: O[i] = powf(a, b); break;
+        case OP_MOD: O[i] = fmodf(a, b); break;
+        default: abort();
+        }
+    }
+}
+#endif
+
 /* Binary arithmetic on F32 / I64 / I32 with numpy broadcasting. */
 static void k_arith(Eng* e, const NodeDef* n)
 {
@@ -110,6 +149,12 @@ static void k_arith(Eng* e, const NodeDef* n)
             }
             if (width > 1 && contiguous == width) {
                 for (int i = 0; i < no; i += width) {
+#ifdef AVX2_FN
+                    if (e->avx2) {
+                        arith_run(full + i, 1, block, 1, O + i, width, op);
+                        continue;
+                    }
+#endif
                     if (op == OP_ADD) {
                         for (int j = 0; j < width; j++) O[i+j] = full[i+j] + block[j];
                     } else {
@@ -119,6 +164,33 @@ static void k_arith(Eng* e, const NodeDef* n)
                 return;
             }
         }
+#ifdef AVX2_FN
+        if (e->avx2 && (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV)) {
+            if (!no) return;
+            if (nav == 1) {
+                arith_run(A, 0, B, 1, O, no, op);
+            } else if (nbv == 1) {
+                arith_run(A, 1, B, 0, O, no, op);
+            } else if (nav == no && nbv == no) {
+                arith_run(A, 1, B, 1, O, no, op);
+            } else {
+                int last = orank - 1, run = od[last], outer = no / run;
+                int64_t ia[6] = {0}, oa = 0, ob = 0;
+                for (int blk = 0; blk < outer; blk++) {
+                    arith_run(A + oa, sa[last] ? 1 : 0, B + ob, sb[last] ? 1 : 0,
+                              O + (size_t)blk * run, run, op);
+                    for (int d = last - 1; d >= 0; d--) {
+                        ia[d]++; oa += sa[d]; ob += sb[d];
+                        if (ia[d] < od[d]) break;
+                        oa -= (int64_t)sa[d] * od[d];
+                        ob -= (int64_t)sb[d] * od[d];
+                        ia[d] = 0;
+                    }
+                }
+            }
+            return;
+        }
+#endif
         if (nav == 1) {
             float a = A[0];
             for (int i = 0; i < no; i++) {
@@ -391,6 +463,56 @@ static float trig(float angle, int cosine)
     return quadrant & 2 ? -y : y;
 }
 
+#ifdef AVX2_FN
+static AVX2_FN __m256 trig8(__m256 angle, int cosine)
+{
+    __m256 q = _mm256_round_ps(_mm256_mul_ps(angle, _mm256_set1_ps(0.63661977236758134f)),
+                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 x = _mm256_sub_ps(angle, _mm256_mul_ps(q, _mm256_set1_ps(1.5703125f)));
+    x = _mm256_sub_ps(x, _mm256_mul_ps(q, _mm256_set1_ps(0.000483989715576171875f)));
+    x = _mm256_add_ps(x, _mm256_mul_ps(q, _mm256_set1_ps(1.628650352358818e-7f)));
+    x = _mm256_add_ps(x, _mm256_mul_ps(q, _mm256_set1_ps(5.564431554416771e-11f)));
+    __m256 t = _mm256_mul_ps(x, x);
+
+    __m256 cp = _mm256_mul_ps(_mm256_set1_ps(2.43722661252832e-5f), t);
+    cp = _mm256_sub_ps(cp, _mm256_set1_ps(0.001388652017340064f));
+    cp = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(cp, t), _mm256_set1_ps(0.04166661947965622f)), t);
+    cp = _mm256_sub_ps(cp, _mm256_set1_ps(0.5f));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, t), _mm256_set1_ps(1.0f));
+
+    __m256 sp = _mm256_mul_ps(_mm256_set1_ps(-0.0001959234114083703f), t);
+    sp = _mm256_add_ps(sp, _mm256_set1_ps(0.008332687365561685f));
+    sp = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(sp, t), _mm256_set1_ps(-0.16666662039822983f)), t);
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, x), x);
+
+    __m256i qi = _mm256_cvttps_epi32(q);
+    __m256i quadrant = _mm256_and_si256(
+        _mm256_add_epi32(qi, _mm256_set1_epi32(cosine)), _mm256_set1_epi32(3));
+    __m256 use_cos = _mm256_castsi256_ps(_mm256_cmpeq_epi32(
+        _mm256_and_si256(quadrant, _mm256_set1_epi32(1)), _mm256_set1_epi32(1)));
+    __m256 y = _mm256_blendv_ps(sp, cp, use_cos);
+    __m256i sign = _mm256_slli_epi32(
+        _mm256_and_si256(quadrant, _mm256_set1_epi32(2)), 30);
+    return _mm256_xor_ps(y, _mm256_castsi256_ps(sign));
+}
+
+static AVX2_FN int trig_vec(const float* A, float* O, int c, int cosine)
+{
+    int i = 0;
+    for (; i + 8 <= c; i += 8) {
+        __m256 angle = _mm256_loadu_ps(A + i);
+        __m256 abs_angle = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), angle);
+        __m256 in_range = _mm256_cmp_ps(abs_angle, _mm256_set1_ps(18838.0f), _CMP_LT_OQ);
+        if (_mm256_movemask_ps(in_range) != 0xFF) {
+            for (int j = 0; j < 8; j++) O[i + j] = trig(A[i + j], cosine);
+            continue;
+        }
+        _mm256_storeu_ps(O + i, trig8(angle, cosine));
+    }
+    return i;
+}
+#endif
+
 static void k_unary(Eng* e, const NodeDef* n)
 {
     const ValueDef* vo = &e->values[n->out[0]];
@@ -401,6 +523,8 @@ static void k_unary(Eng* e, const NodeDef* n)
 #ifdef AVX2_FN
     if (e->avx2 && (n->op == OP_EXP || n->op == OP_SIGMOID))
         first = activation8(A, O, c, n->op);
+    if (e->avx2 && (n->op == OP_COS || n->op == OP_SIN))
+        first = trig_vec(A, O, c, n->op == OP_COS);
 #endif
     switch (n->op) {
     case OP_SQRT:      for (int i = 0; i < c; i++) O[i] = sqrtf(A[i]); break;
@@ -408,8 +532,8 @@ static void k_unary(Eng* e, const NodeDef* n)
     case OP_LOG:       for (int i = 0; i < c; i++) O[i] = logf(A[i]); break;
     case OP_SIGMOID:   for (int i = first; i < c; i++) O[i] = sigmoid(A[i]); break;
     case OP_TANH:      for (int i = 0; i < c; i++) O[i] = tanhf(A[i]); break;
-    case OP_COS:       for (int i = 0; i < c; i++) O[i] = trig(A[i], 1); break;
-    case OP_SIN:       for (int i = 0; i < c; i++) O[i] = trig(A[i], 0); break;
+    case OP_COS:       for (int i = first; i < c; i++) O[i] = trig(A[i], 1); break;
+    case OP_SIN:       for (int i = first; i < c; i++) O[i] = trig(A[i], 0); break;
     case OP_FLOOR:     for (int i = 0; i < c; i++) O[i] = floorf(A[i]); break;
     case OP_ROUND:     for (int i = 0; i < c; i++) O[i] = rintf(A[i]); break;
     case OP_ERF:       for (int i = 0; i < c; i++) O[i] = erff(A[i]); break;
@@ -446,6 +570,44 @@ static void k_clip(Eng* e, const NodeDef* n)
 
 /* ---- quantisation ----------------------------------------------------- */
 
+#ifdef AVX2_FN
+static AVX2_FN int dql_minmax8(const float* X, int c, float* lmin, float* lmax)
+{
+    __m256 mn = _mm256_setzero_ps(), mx = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= c; i += 8) {
+        __m256 x = _mm256_loadu_ps(X + i);
+        mn = _mm256_min_ps(mn, x);
+        mx = _mm256_max_ps(mx, x);
+    }
+    _mm256_storeu_ps(lmin, mn);
+    _mm256_storeu_ps(lmax, mx);
+    return i;
+}
+
+static AVX2_FN int dql_quant8(const float* X, uint8_t* Y, int c, float s, int z)
+{
+    __m256 vs = _mm256_set1_ps(s);
+    __m256 lo = _mm256_set1_ps(-(float)z);
+    __m256 hi = _mm256_set1_ps(255.0f - (float)z);
+    __m256 vz = _mm256_set1_ps((float)z);
+    int i = 0;
+    for (; i + 8 <= c; i += 8) {
+        __m256 q = _mm256_div_ps(_mm256_loadu_ps(X + i), vs);
+        q = _mm256_max_ps(q, lo);
+        q = _mm256_min_ps(q, hi);
+        q = _mm256_round_ps(q, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256i v = _mm256_cvttps_epi32(_mm256_add_ps(q, vz));
+        __m128i lo128 = _mm256_castsi256_si128(v);
+        __m128i hi128 = _mm256_extracti128_si256(v, 1);
+        __m128i p16 = _mm_packs_epi32(lo128, hi128);
+        __m128i p8 = _mm_packus_epi16(p16, p16);
+        _mm_storel_epi64((__m128i*)(Y + i), p8);
+    }
+    return i;
+}
+#endif
+
 static void k_dql(Eng* e, const NodeDef* n)
 {
     const ValueDef* vx = &e->values[n->in[0]];
@@ -456,7 +618,18 @@ static void k_dql(Eng* e, const NodeDef* n)
     uint8_t* zp = D(n->out[2]);
 
     float mn = 0.0f, mx = 0.0f;
-    for (int i = 0; i < c; i++) {
+    int i = 0;
+#ifdef AVX2_FN
+    if (e->avx2) {
+        float lmin[8], lmax[8];
+        i = dql_minmax8(X, c, lmin, lmax);
+        for (int j = 0; j < 8; j++) {
+            if (lmin[j] < mn) mn = lmin[j];
+            if (lmax[j] > mx) mx = lmax[j];
+        }
+    }
+#endif
+    for (; i < c; i++) {
         if (X[i] < mn) mn = X[i];
         if (X[i] > mx) mx = X[i];
     }
@@ -468,7 +641,11 @@ static void k_dql(Eng* e, const NodeDef* n)
     *scale = s;
     *zp = (uint8_t)z;
 
-    for (int i = 0; i < c; i++) {
+    i = 0;
+#ifdef AVX2_FN
+    if (e->avx2) i = dql_quant8(X, Y, c, s, z);
+#endif
+    for (; i < c; i++) {
         /* ORT rounds before adding the zero point; rounding after it flips
          * the .5 ties (off-by-one on quantized values) */
         float q = X[i] / s;
@@ -769,6 +946,34 @@ static void k_reshape(Eng* e, const NodeDef* n)
 }
 
 /* generic n-d transpose by element size */
+#ifdef AVX2_FN
+static AVX2_FN void transpose4_f32(const float* A, int lda, float* O, int ldo)
+{
+    __m128 r0 = _mm_loadu_ps(A);
+    __m128 r1 = _mm_loadu_ps(A + lda);
+    __m128 r2 = _mm_loadu_ps(A + 2 * lda);
+    __m128 r3 = _mm_loadu_ps(A + 3 * lda);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    _mm_storeu_ps(O, r0);
+    _mm_storeu_ps(O + ldo, r1);
+    _mm_storeu_ps(O + 2 * ldo, r2);
+    _mm_storeu_ps(O + 3 * ldo, r3);
+}
+
+static AVX2_FN void transpose_swap_f32(const float* A, float* O, int rows, int cols)
+{
+    int i = 0, j = 0;
+    for (; i + 4 <= rows; i += 4) {
+        for (j = 0; j + 4 <= cols; j += 4)
+            transpose4_f32(A + i * cols + j, cols, O + j * rows + i, rows);
+        for (; j < cols; j++)
+            for (int r = 0; r < 4; r++) O[j * rows + i + r] = A[(i + r) * cols + j];
+    }
+    for (; i < rows; i++)
+        for (int c = 0; c < cols; c++) O[c * rows + i] = A[i * cols + c];
+}
+#endif
+
 static void k_transpose(Eng* e, const NodeDef* n)
 {
     const ValueDef* vi = &e->values[n->in[0]];
@@ -782,8 +987,42 @@ static void k_transpose(Eng* e, const NodeDef* n)
     for (int i = 0; i < R; i++) { id[i] = 0; od[i] = vo->dims[i]; }
     const char* A = D(n->in[0]);
     char* O = D(n->out[0]);
-    int64_t oa = 0, oo = 0;
     int total = vcount(vo);
+
+#ifdef AVX2_FN
+    if (e->avx2 && vi->dtype == DT_F32 && R >= 2) {
+        int swap = perm[R - 1] == R - 2 && perm[R - 2] == R - 1;
+        for (int i = 0; i < R - 2; i++) if (perm[i] != i) swap = 0;
+        int rows = vi->dims[R - 2], cols = vi->dims[R - 1];
+        if (swap && rows > 0 && cols > 0) {
+            int batch = total / (rows * cols);
+            for (int b = 0; b < batch; b++)
+                transpose_swap_f32((const float*)A + (size_t)b * rows * cols,
+                                   (float*)O + (size_t)b * rows * cols, rows, cols);
+            return;
+        }
+    }
+#endif
+    if (R >= 1 && perm[R - 1] == R - 1) {
+        /* Last axis stays contiguous: move whole inner blocks. */
+        int inner = vi->dims[R - 1];
+        int outer = vcount(vo) / (inner ? inner : 1);
+        int64_t oa = 0;
+        size_t oo = 0;
+        for (int c = 0; c < outer; c++) {
+            memcpy(O + oo, A + oa * es, (size_t)inner * es);
+            oo += (size_t)inner * es;
+            for (int d = R - 2; d >= 0; d--) {
+                id[d]++;
+                oa += is[perm[d]];
+                if (id[d] < od[d]) break;
+                oa -= (int64_t)is[perm[d]] * od[d];
+                id[d] = 0;
+            }
+        }
+        return;
+    }
+    int64_t oa = 0, oo = 0;
     for (int c = 0; c < total; c++) {
         memcpy(O + oo, A + oa * es, es);
         oo += es;
