@@ -69,9 +69,15 @@ jobs:
 
       - name: Compare SIMD and scalar output
         if: runner.os != 'Windows'
+        shell: bash
         env:
           IPA: "həlˈoʊ wˈɜːld, ðɪs ɪz ə tˈɛst ʌv sˈɪmpəl spˈiːtʃ."
         run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            otool -L ./chotu_tts | tee .release-ci/dependencies.log
+          else
+            ldd ./chotu_tts | tee .release-ci/dependencies.log
+          fi
           CFLAGS=-DCHOTU_NO_SIMD OUT=chotu_tts_scalar ./build.sh
           ./chotu_tts --ipa "$IPA" -q -o simd.wav
           ./chotu_tts_scalar --ipa "$IPA" -q -o scalar.wav
@@ -148,8 +154,9 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS.txt
           gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$CANDIDATE" --jq '.[].ref' > ../existing-tags
-          if grep -Fxq "refs/tags/$CANDIDATE" ../existing-tags; then
-            echo "This tag already exists. Choose a new candidate." >&2
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > ../existing-releases
+          if grep -Fxq "refs/tags/$CANDIDATE" ../existing-tags || grep -Fxq "$CANDIDATE" ../existing-releases; then
+            echo "This tag or release already exists. Choose a new candidate." >&2
             exit 1
           fi
           gh release create "$CANDIDATE" ./*.zip ./*.tar.gz SHA256SUMS.txt \

@@ -53,7 +53,7 @@ python tools/test_engine.py --strict
 
 ## CI 验收和发布草稿
 
-1. PR 和 main 触发五个原生任务。构建环境为 Windows 2025 x64、macOS 15 ARM64 和 Intel、Ubuntu 24.04 x64 和 ARM64。Linux x64 还会校验原始 ONNX 的 SHA-256 并运行严格数值回归。
+1. PR 和 main 触发五个原生任务。构建环境为 Windows 2025 x64、macOS 15 ARM64 和 Intel、Ubuntu 24.04 x64 和 ARM64。Linux x64 校验原始 ONNX 的 SHA-256 后，用 QEMU Haswell-v4 固定参考程序的 AVX2/FMA 路径，原生 C 进程按 `--strict` 对照 100 项输出。另用禁用 FMA 的 CPU 模型验证标量回退。
 2. 每个任务设置 `CHOTU_CI_OUTPUT=.release-ci` 和 `CHOTU_TARGET`，解压 CLI 后验证离线 IPA、普通英文、八音色和常驻服务。查看 `native-<平台>-<架构>` 里的 `tests.log` 和 `samples/`。Linux 使用 ALSA 虚拟输出对照 PCM。无设备的任务记录 WAV 降级，实际播放需要在有扬声器的机器上确认。
 3. 汇总任务验证提交、文件清单与摘要。`release-candidate` 内有两个 Windows ZIP、四个 tar.gz 和一份统一的 SHA256SUMS.txt。维护者可以在 Windows 下载各平台样音试听。
 4. 在 Actions 的 build 工作流选择 Run workflow，分支选 main。留空 candidate 只构建，输入新版本如 `v0.1.0-rc.1` 会在全部验证通过后创建预发布草稿。核对提交、六份压缩包和总清单后由维护者决定公开时间。仓库标签独立于 `config.json` 的模型 revision。

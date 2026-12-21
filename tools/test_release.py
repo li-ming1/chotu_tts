@@ -94,10 +94,12 @@ class NativeRelease(unittest.TestCase):
                 self.assertTrue(check_sums(runtime))
                 exe = runtime / ('chotu_tts.exe' if os.name == 'nt' else 'chotu_tts')
                 self.assertTrue(os.access(exe, os.X_OK))
-                for path in ('README.md', 'LICENSE', 'NOTICE', 'licenses/Apache-2.0.txt',
+                self.assertEqual(exe.read_bytes(), (ROOT / exe.name).read_bytes())
+                self.assertEqual((runtime / 'README.md').read_bytes(),
+                                 (ROOT / 'docs/QUICKSTART.md').read_bytes())
+                for path in ('LICENSE', 'NOTICE', 'licenses/Apache-2.0.txt',
                              'licenses/ONNXRuntime-MIT.txt', 'vocab.json', 'model.weights'):
-                    self.assertEqual((runtime / path).read_bytes(),
-                                     (ROOT / ('docs/QUICKSTART.md' if path == 'README.md' else path)).read_bytes())
+                    self.assertEqual((runtime / path).read_bytes(), (ROOT / path).read_bytes())
                 self.assertEqual(len(list(runtime.glob('*.bin'))), 8)
                 for pattern in ('*espeak*', '*.onnx', '*.py', '*.wav'):
                     self.assertFalse(list(runtime.rglob(pattern)))
@@ -105,6 +107,14 @@ class NativeRelease(unittest.TestCase):
                                cwd=work, timeout=30, check=True)
                 with wave.open(str(work / 'offline.wav')) as audio:
                     self.assertEqual((audio.getframerate(), audio.getnframes()), (24000, 14400))
+                if os.name == 'nt':
+                    with zipfile.ZipFile(packages / 'chotu-tts-skill-win-x64.zip') as skill:
+                        skill.extractall(work)
+                    self.assertTrue(check_sums(work / 'chotu-tts'))
+                    assets = work / 'chotu-tts/assets'
+                    for path in runtime.rglob('*'):
+                        if path.is_file() and path.suffix in ('.exe', '.ps1', '.weights', '.bin', '.json'):
+                            self.assertEqual((assets / path.relative_to(runtime)).read_bytes(), path.read_bytes())
                 if 'CHOTU_CI_OUTPUT' in os.environ:
                     self.check_candidate(runtime, work, output / 'samples')
 
