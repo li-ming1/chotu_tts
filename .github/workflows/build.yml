@@ -84,11 +84,14 @@ jobs:
           model=chotu_tts_v0_3_int8_mm.onnx
           curl -fsSL --retry 3 -o "$model" "https://huggingface.co/KingNish/Chotu-TTS-v0.3/resolve/1af3810a58e16ab40b0585a3601f8b1fe97d27fd/$model"
           echo "77ce2894585d9bf7b53cf64314e48957fcd03536ef4614fd1fe9fb14c3f58874  $model" | sha256sum -c -
-          # Match the reference used to validate the original C execution plan.
+          # MLAS selects different kernels on AVX-512 hosts. Keep the reference on
+          # the AVX2/FMA model used for validation. The C worker runs natively.
+          sudo apt-get install -y qemu-user
           python -m pip install numpy==2.5.2 onnxruntime==1.31.0
-          lscpu | grep -E 'Model name|Flags:'
           ./build.sh engine_test
-          python tools/test_engine.py --strict 2>&1 | tee .release-ci/reference.log
+          qemu-x86_64 -cpu Haswell-v4 "$(command -v python)" tools/test_engine.py --strict 2>&1 | tee .release-ci/reference.log
+          qemu-x86_64 -cpu Haswell-v4,-fma ./chotu_tts --ipa 'həlˈoʊ wˈɜːld' -q -o fallback.wav 2>&1 | tee .release-ci/fallback.log
+          grep -F '[c] scalar' .release-ci/fallback.log
 
       - name: Upload tested packages, listening samples and logs
         uses: actions/upload-artifact@v7
