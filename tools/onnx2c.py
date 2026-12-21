@@ -179,9 +179,36 @@ def main():
     last = {x: i for i, node in enumerate(kept) for x in node.input}
     fused = fusion_points(kept, A, pinned, last)
     print(f"{len(fused)} fused projections")
+    # Shape-only ops can reuse a non-pinned input slot instead of copying.
+    alias_src = {}
+    for node in kept:
+        if not node.input or len(node.output) != 1:
+            continue
+        if node.op_type in ("Reshape", "Squeeze", "Unsqueeze"):
+            view = True
+        elif node.op_type == "Gather":
+            data = node.input[0]
+            idx = node.input[1]
+            axis = next((a.i for a in node.attribute if a.name == "axis"), 0)
+            view = (data in A and idx in A and A[idx].size == 1
+                    and (axis % max(1, A[data].ndim)) == 0)
+        else:
+            view = False
+        if view:
+            src, out = node.input[0], node.output[0]
+            src_ok = src not in pinned or node.op_type == "Gather"
+            if (src_ok and src in dynamic and out in dynamic and out in last
+                    and out not in pinned and src != out):
+                alias_src[out] = src
+    for node in reversed(kept):
+        for out in node.output:
+            src = alias_src.get(out)
+            if src is not None:
+                last[src] = max(last.get(src, -1), last[out])
+    print(f"{len(alias_src)} zero-copy reshapes")
     expires = [[] for _ in kept]
     for name, index in last.items():
-        if name in dynamic and name not in pinned:
+        if name in dynamic and name not in pinned and name not in alias_src:
             expires[index].append(name)
     available = set()
     capacities = []
@@ -207,7 +234,16 @@ def main():
     for i, node in enumerate(kept):
         for name in node.output:
             if name:
-                reserve(name)
+                src = alias_src.get(name)
+                if src is not None:
+                    k, sk = vid[name], vid[src]
+                    slot = slots[sk]
+                    slots[k] = slot
+                    size = max(64, (vals[k][4] + 63) & ~63)
+                    capacities[slot] = max(capacities[slot], size)
+                    available.discard(slot)
+                else:
+                    reserve(name)
         for name in expires[i]:
             available.add(slots[vid[name]])
         for name in node.output:
