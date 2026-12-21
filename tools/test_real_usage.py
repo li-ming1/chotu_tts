@@ -17,7 +17,7 @@ import time
 import unittest
 import wave
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get('CHOTU_TEST_RUNTIME', Path(__file__).resolve().parents[1]))
 EXE = ROOT / ('chotu_tts.exe' if os.name == 'nt' else 'chotu_tts')
 IPA = "həlˈoʊ wˈɜːld, ðɪs ɪz ə tˈɛst ʌv sˈɪmpəl spˈiːtʃ."
 VOICES = ("af_heart", "af_bella", "af_nicole", "am_adam",
@@ -37,7 +37,8 @@ def _has_espeak():
 
 
 NEEDS_ESPEAK = unittest.skipUnless(
-    _has_espeak(), "run tools/setup-english.ps1 or install espeak-ng for plain text")
+    'CHOTU_TEST_RUNTIME' in os.environ or _has_espeak(),
+    "run tools/setup-english.ps1 or install espeak-ng for plain text")
 
 
 def wav_stats(path: Path):
@@ -104,6 +105,61 @@ def finish_socket(sock: socket.socket):
 
 
 class RealUsage(unittest.TestCase):
+    @unittest.skipUnless('CHOTU_TEST_RUNTIME' in os.environ, 'packaged playback probe')
+    def test_playback(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            output = folder / 'play.wav'
+            args = [EXE, '--ipa', IPA, '-p', '-o', output]
+            env = os.environ.copy()
+            if sys.platform == 'linux':
+                # Capture what the ALSA backend actually writes, including the last buffer.
+                config = folder / 'asound.conf'
+                capture = folder / 'alsa.raw'
+                config.write_text('pcm.null { type null }\n'
+                                  'pcm.!default { type file slave.pcm "null" '
+                                  f'file "{capture}" format "raw" }}\n', encoding='utf-8')
+                env['ALSA_CONFIG_PATH'] = str(config)
+            proc = subprocess.run(args, cwd=folder, env=env, capture_output=True, timeout=20)
+            log = proc.stderr.decode(errors='replace')
+            self.assertEqual(proc.returncode, 0, log)
+            sound = wav_stats(output)
+            self.assertGreater(sound['rms'], 100)
+            if sys.platform == 'linux':
+                self.assertNotIn('--play ignored', log)
+                self.assertEqual(capture.read_bytes(), sound['raw'])
+                config.write_text('pcm.!default { type null_device_missing }\n', encoding='utf-8')
+                output.unlink()
+                fallback = subprocess.run(args, cwd=folder, env=env, capture_output=True, timeout=20)
+                self.assertEqual(fallback.returncode, 0, fallback.stderr)
+                self.assertIn(b'--play ignored', fallback.stderr)
+                self.assertEqual(wav_stats(output)['raw'], sound['raw'])
+            elif '--play ignored' in log:
+                self.skipTest('no audio device, WAV fallback passed, playback unverified')
+            self.assertIn('[play] drained', log)
+            print('Playback drained successfully')
+
+    @unittest.skipUnless('CHOTU_SAMPLES' in os.environ, 'release listening samples')
+    def test_listening_samples(self):
+        samples = Path(os.environ['CHOTU_SAMPLES'])
+        samples.mkdir(parents=True, exist_ok=True)
+        utterance = 'Hello, world. This is a test of simple speech.'
+        cases = [
+            ('ipa', ['--ipa', IPA], None),
+            ('english', [utterance], None),
+            ('voice-rate', ['-i'], f'@voice am_adam\n@rate 1.15\n{utterance}\n'
+             'The second sentence should play through to the end.\n'),
+        ]
+        for name, args, text in cases:
+            with self.subTest(sample=name):
+                output = samples / f'{name}.wav'
+                proc, log = run_exe(EXE, [*args, '-o', output], cwd=samples, input_text=text)
+                self.assertEqual(proc.returncode, 0, log)
+                stats = wav_stats(output)
+                self.assertGreater(stats['rms'], 100, log)
+                self.assertEqual(stats['clipped'], 0, log)
+                print(f"{name}: {stats['frames']} frames, RMS {stats['rms']:.1f}, peak {stats['peak']}")
+
     @NEEDS_ESPEAK
     def test_unicode_paths(self):
         with tempfile.TemporaryDirectory() as name:
@@ -226,8 +282,17 @@ class RealUsage(unittest.TestCase):
             folder = Path(name)
             port = self._free_port()
             output = folder / "daemon.wav"
+            options = []
+            env = os.environ.copy()
+            if 'CHOTU_TEST_RUNTIME' in env:
+                options.append('-p')
+                if sys.platform == 'linux':
+                    config = folder / 'asound.conf'
+                    config.write_text('pcm.!default { type null }\n', encoding='utf-8')
+                    env['ALSA_CONFIG_PATH'] = str(config)
             proc = subprocess.Popen(
-                [str(EXE), "--serve", str(port), "--ipa", "--token", "secret", "-q", "-o", str(output)],
+                [str(EXE), "--serve", str(port), "--ipa", "--token", "secret", "-q", "-o", str(output),
+                 *options], env=env,
                 cwd=str(folder),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -254,7 +319,9 @@ class RealUsage(unittest.TestCase):
                     pass
                 speech.close()
 
+                interrupted_size = output.stat().st_size
                 follow_up = connect_when_ready(proc, ("127.0.0.1", port))
+                follow_up.settimeout(15)
                 follow_up.sendall(("secret\n" + IPA + "\n").encode("utf-8"))
                 finish_socket(follow_up)
                 self.assertIsNone(proc.poll())
@@ -269,6 +336,12 @@ class RealUsage(unittest.TestCase):
             self.assertIn("[cmd] rate 1.25x", log)
             self.assertIn("[cmd] voice am_adam", log)
             self.assertIn("[cmd] stop", log)
+            self.assertNotIn('playback failed', log)
+            if options:
+                if sys.platform == 'linux':
+                    self.assertNotIn('--play ignored', log)
+                print('Daemon stop and resume:', 'WAV fallback' if '--play ignored' in log else 'playback')
+            self.assertGreater(output.stat().st_size, interrupted_size)
             stats = wav_stats(output)
             self.assertGreater(stats["frames"], 0)
             self.assertLess(stats["frames"], 2500000)

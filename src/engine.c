@@ -104,7 +104,8 @@ static int HAS_AVX2(void)
 {
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
-    if (!(c & ((1u << 27) | (1u << 28) | (1u << 12)))) return 0; /* OSXSAVE, AVX, FMA */
+    const unsigned required = (1u << 27) | (1u << 28) | (1u << 12); /* OSXSAVE, AVX, FMA */
+    if ((c & required) != required) return 0;
     unsigned xcr0_lo, xcr0_hi;
     __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
     (void)xcr0_hi;
