@@ -38,11 +38,12 @@ echo           set VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Communit
 exit /b 1
 
 :gcc
-gcc -O3 -std=c11 -Wall -Wextra -static -Iinclude -o %target%.exe %sources% -lwinmm -lws2_32
+rem Keep scalar mul/add separate to match the explicit SIMD kernels.
+gcc -O3 -std=c11 -Wall -Wextra -ffp-contract=off -static -Iinclude -o %target%.exe %sources% -lwinmm -lws2_32
 goto :check
 
 :msvc
-cl /nologo /std:c11 /O2 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
+cl /nologo /std:c11 /O2 /MT /utf-8 /fp:precise /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
    %sources% /link /OUT:%target%.exe shell32.lib winmm.lib ws2_32.lib
 goto :check
 
