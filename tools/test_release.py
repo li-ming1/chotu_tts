@@ -1,11 +1,13 @@
-"""Exercise the Windows distribution from a clean directory after build.bat."""
+"""Build native packages and test the exact archives destined for release."""
 import hashlib
 import os
 from pathlib import Path
+import platform
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import wave
@@ -21,6 +23,101 @@ def check_sums(folder):
     actual = {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
               for p in folder.rglob('*') if p.is_file() and p.name != 'SHA256SUMS.txt'}
     return expected == actual and len(expected) == len(lines)
+
+
+class ReleaseCollection(unittest.TestCase):
+    def test_only_complete_matching_builds_are_collected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            command = [sys.executable, ROOT / 'tools/collect_release.py', 'builds', 'dist', 'abc123']
+            for target in ('linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64', 'win-x64'):
+                job = work / 'builds' / f'native-{target}'
+                packages = job / 'packages'
+                packages.mkdir(parents=True)
+                (job / 'commit.txt').write_text('abc123')
+                names = [f'chotu-tts-{target}.tar.gz']
+                if target == 'win-x64':
+                    names = ['chotu-tts-win-x64.zip', 'chotu-tts-skill-win-x64.zip']
+                lines = []
+                for name in names:
+                    data = name.encode()
+                    (packages / name).write_bytes(data)
+                    lines.append(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
+                (packages / 'SHA256SUMS.txt').write_text(''.join(lines))
+            subprocess.run(command, cwd=work, check=True)
+            self.assertTrue(check_sums(work / 'dist'))
+            self.assertEqual(len(list((work / 'dist').iterdir())), 7)
+            command[3] = 'bad'
+            for failure in ('commit', 'checksum', 'missing'):
+                with self.subTest(failure=failure):
+                    (job / 'commit.txt').write_text('other' if failure == 'commit' else 'abc123')
+                    if failure == 'checksum':
+                        (packages / names[0]).write_bytes(b'truncated')
+                    if failure == 'missing':
+                        (packages / names[0]).unlink()
+                    result = subprocess.run(command, cwd=work, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((work / 'bad').exists())
+
+
+class NativeRelease(unittest.TestCase):
+    def test_cli_archive(self):
+        # CI keeps the tested archives. Local runs never replace release/.
+        with tempfile.TemporaryDirectory(dir=ROOT, prefix='.release-') as name:
+            output = Path(os.environ.get('CHOTU_CI_OUTPUT', name)).resolve()
+            packages = output / 'packages'
+            subprocess.run([sys.executable, ROOT / 'tools/package.py', packages],
+                           cwd=ROOT, check=True, timeout=60)
+            self.assertTrue(check_sums(packages))
+            system = {'win32': 'win', 'darwin': 'macos', 'linux': 'linux'}[sys.platform]
+            machine = platform.machine().lower()
+            arch = {'amd64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[machine]
+            target = f'{system}-{arch}'
+            self.assertEqual(os.environ.get('CHOTU_TARGET', target), target)
+            base = f'chotu-tts-{target}'
+            with tempfile.TemporaryDirectory(prefix='chotu package ') as folder:
+                work = Path(folder)
+                if os.name == 'nt':
+                    with zipfile.ZipFile(packages / f'{base}.zip') as archive:
+                        archive.extractall(work)
+                else:
+                    with tarfile.open(packages / f'{base}.tar.gz') as archive:
+                        for entry in archive:
+                            self.assertTrue(entry.isfile())
+                            self.assertTrue(entry.name.startswith(base + '/'))
+                            self.assertNotIn('..', Path(entry.name).parts)
+                        archive.extractall(work)
+                runtime = work / base
+                self.assertTrue(check_sums(runtime))
+                exe = runtime / ('chotu_tts.exe' if os.name == 'nt' else 'chotu_tts')
+                self.assertTrue(os.access(exe, os.X_OK))
+                for path in ('README.md', 'LICENSE', 'NOTICE', 'licenses/Apache-2.0.txt',
+                             'licenses/ONNXRuntime-MIT.txt', 'vocab.json', 'model.weights'):
+                    self.assertEqual((runtime / path).read_bytes(),
+                                     (ROOT / ('docs/QUICKSTART.md' if path == 'README.md' else path)).read_bytes())
+                self.assertEqual(len(list(runtime.glob('*.bin'))), 8)
+                for pattern in ('*espeak*', '*.onnx', '*.py', '*.wav'):
+                    self.assertFalse(list(runtime.rglob(pattern)))
+                subprocess.run([exe, '--ipa', 'həlˈoʊ wˈɜːld', '-o', 'offline.wav'],
+                               cwd=work, timeout=30, check=True)
+                with wave.open(str(work / 'offline.wav')) as audio:
+                    self.assertEqual((audio.getframerate(), audio.getnframes()), (24000, 14400))
+                if 'CHOTU_CI_OUTPUT' in os.environ:
+                    self.check_candidate(runtime, work, output / 'samples')
+
+    def check_candidate(self, runtime, work, samples):
+        if os.name == 'nt':
+            # Reuse the files verified by setup-english.ps1 after the offline test.
+            shutil.copyfile(ROOT / 'espeak-ng.dll', runtime / 'espeak-ng.dll')
+            shutil.copytree(ROOT / 'espeak-ng-data', runtime / 'espeak-ng-data')
+        env = dict(os.environ, CHOTU_TEST_RUNTIME=str(runtime), CHOTU_SAMPLES=str(samples))
+        subprocess.run([sys.executable, ROOT / 'tools/test_real_usage.py', '-v'],
+                       cwd=work, env=env, check=True, timeout=240)
+        for name in ('english.wav', 'ipa.wav', 'voice-rate.wav'):
+            with wave.open(str(samples / name)) as audio:
+                self.assertEqual((audio.getframerate(), audio.getsampwidth(), audio.getnchannels()),
+                                 (24000, 2, 1))
+                self.assertGreater(audio.getnframes(), 0)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows release packages')

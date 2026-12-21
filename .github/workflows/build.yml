@@ -4,29 +4,49 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: 'Optional draft prerelease tag, e.g. v0.1.0-rc.1 (main only)'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   build-and-test:
+    name: ${{ matrix.target }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - target: win-x64
+            os: windows-2025
             build: .\build.bat
             english: .\tools\setup-english.ps1
-          - os: macos-latest
+          - target: macos-arm64
+            os: macos-15
             build: ./build.sh
             english: brew install espeak-ng
-          - os: ubuntu-latest
+          - target: macos-x64
+            os: macos-15-intel
             build: ./build.sh
-            english: sudo apt-get update && sudo apt-get install -y espeak-ng
-          - os: ubuntu-24.04-arm
+            english: brew install espeak-ng
+          - target: linux-x64
+            os: ubuntu-24.04
             build: ./build.sh
-            english: sudo apt-get update && sudo apt-get install -y espeak-ng
+            english: sudo apt-get update && sudo apt-get install -y espeak-ng libasound2t64
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            build: ./build.sh
+            english: sudo apt-get update && sudo apt-get install -y espeak-ng libasound2t64
     runs-on: ${{ matrix.os }}
+    env:
+      CHOTU_TARGET: ${{ matrix.target }}
+      CHOTU_CI_OUTPUT: .release-ci
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v5
 
@@ -40,8 +60,12 @@ jobs:
       - name: Install the English front end
         run: ${{ matrix.english }}
 
-      - name: Test
-        run: python -m unittest tools.test_cli tools.test_real_usage tools.test_release
+      - name: Test source and unpacked distributions
+        shell: bash
+        run: |
+          mkdir -p .release-ci
+          echo "$GITHUB_SHA" > .release-ci/commit.txt
+          python -m unittest -v tools.test_cli tools.test_real_usage tools.test_release 2>&1 | tee .release-ci/tests.log
 
       - name: Compare SIMD and scalar output
         if: runner.os != 'Windows'
@@ -52,3 +76,77 @@ jobs:
           ./chotu_tts --ipa "$IPA" -q -o simd.wav
           ./chotu_tts_scalar --ipa "$IPA" -q -o scalar.wav
           python -c "import sys; a=open('simd.wav','rb').read(); b=open('scalar.wav','rb').read(); print('bytes', len(a), len(b), 'identical', a == b); sys.exit(a != b)"
+
+      - name: Compare streaming output with the pinned ONNX model
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        run: |
+          model=chotu_tts_v0_3_int8_mm.onnx
+          curl -fsSL --retry 3 -o "$model" "https://huggingface.co/KingNish/Chotu-TTS-v0.3/resolve/1af3810a58e16ab40b0585a3601f8b1fe97d27fd/$model"
+          echo "77ce2894585d9bf7b53cf64314e48957fcd03536ef4614fd1fe9fb14c3f58874  $model" | sha256sum -c -
+          python -m pip install numpy onnxruntime
+          ./build.sh engine_test
+          python tools/test_engine.py --strict 2>&1 | tee .release-ci/reference.log
+
+      - name: Upload tested packages, listening samples and logs
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.target }}
+          path: .release-ci/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  collect:
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: builds
+      - name: Verify commit, file list and checksums
+        run: python3 tools/collect_release.py builds dist "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-candidate
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' && inputs.candidate != ''
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: draft-${{ inputs.candidate }}
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+    steps:
+      - name: Validate candidate branch and tag
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$CANDIDATE" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-rc[.][0-9]+$ ]]
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-candidate
+          path: dist
+      - name: Prepare draft prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$CANDIDATE" --jq '.[].ref' > ../existing-tags
+          if grep -Fxq "refs/tags/$CANDIDATE" ../existing-tags; then
+            echo "This tag already exists. Choose a new candidate." >&2
+            exit 1
+          fi
+          gh release create "$CANDIDATE" ./*.zip ./*.tar.gz SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease \
+            --title "chotu_tts $CANDIDATE" --generate-notes

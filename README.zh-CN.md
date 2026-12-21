@@ -2,15 +2,17 @@
 
 [English](README.md) | 简体中文
 
-Windows x64、macOS 和 Linux 源码上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-TTS v0.3，可边合成边播放，也能把声音保存为 24 kHz、16 位单声道 WAV。提供八个音色，运行时无需 Python、ONNX Runtime 或云服务。
+Windows x64、macOS 和 Linux 上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-TTS v0.3，可边合成边播放，也能把声音保存为 24 kHz、16 位单声道 WAV。提供八个音色，运行时无需 Python、ONNX Runtime 或云服务。
 
 | 用途 | 选择 | 入口 |
 | --- | --- | --- |
 | 让 Agent 开口、换声、调速、打断 | `chotu-tts-skill-win-x64.zip` | `chotu-tts/scripts/say.ps1` |
 | 播放、导出 WAV、接入自己的程序 | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
-| 从源码构建 | 项目根目录 | `.\build.bat` |
+| macOS CLI | `chotu-tts-macos-arm64.tar.gz` 或 `chotu-tts-macos-x64.tar.gz` | 解压后运行 `./chotu_tts` |
+| Linux CLI | `chotu-tts-linux-x64.tar.gz` 或 `chotu-tts-linux-arm64.tar.gz` | 解压后运行 `./chotu_tts` |
+| 从源码构建 | 项目根目录 | `.\build.bat` 或 `./build.sh` |
 
-两个 ZIP 都从 [最新发布](https://github.com/li-ming1/chotu_tts/releases/latest) 下载，面向 Windows x64；macOS 和 Linux 从源码构建。两个包都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
+正式版和预发布版见 [Releases](https://github.com/li-ming1/chotu_tts/releases)。试用构建可在 [Actions](https://github.com/li-ming1/chotu_tts/actions/workflows/build.yml) 下载成功运行中的 `release-candidate`。各包都带有运行器、权重、词表、八个音色和许可。普通英文另装 eSpeak NG。macOS 和 Linux 用户见 [快速开始](docs/QUICKSTART.md)，以下示例使用 PowerShell。
 
 ## 从这里开始
 

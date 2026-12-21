@@ -1,4 +1,21 @@
-# chotu_tts · Windows x64
+# chotu_tts
+
+## macOS 与 Linux
+
+解压后在含有 `chotu_tts` 的目录执行。选择与 CPU 匹配的 x64 或 ARM64 包。macOS 使用系统 AudioToolbox，Linux 播放需要 ALSA 和可用的默认输出设备。
+
+```sh
+./chotu_tts --ipa 'həlˈoʊ wˈɜːld' -o offline.wav
+# macOS
+brew install espeak-ng
+# Ubuntu 24.04
+sudo apt-get install espeak-ng libasound2t64
+./chotu_tts 'Hello, how are you?' -v bf_emma -p -o hello.wav
+```
+
+第一行可离线验证。普通英文只需执行对应系统的安装命令。去掉 `-p` 可仅导出 WAV。日志出现 `--play ignored` 表示设备打开失败，程序会继续导出 WAV。
+
+## Windows x64
 
 解压完整目录，在 `chotu_tts.exe` 所在目录打开 PowerShell。模型、词表和八个音色已随包提供。合成在本机 CPU 上完成，输出为 24 kHz 单声道 16 位 PCM。
 

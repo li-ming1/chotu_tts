@@ -1,6 +1,6 @@
 # chotu_tts
 
-Local English text-to-speech for Windows x64, with macOS and Linux source support. A C11 engine runs Chotu-TTS v0.3 on the CPU, speaking while it synthesizes or writing 24 kHz 16-bit mono WAV files. Eight voices. No Python, no ONNX Runtime and no cloud service at runtime.
+Local English text-to-speech for Windows x64, macOS and Linux. A C11 engine runs Chotu-TTS v0.3 on the CPU, speaking while it synthesizes or writing 24 kHz 16-bit mono WAV files. Eight voices. No Python, no ONNX Runtime and no cloud service at runtime.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -8,9 +8,13 @@ English | [简体中文](README.zh-CN.md)
 | --- | --- | --- |
 | Let an agent speak, switch voice, change rate, interrupt | `chotu-tts-skill-win-x64.zip` | `chotu-tts/scripts/say.ps1` |
 | Play, export WAV, drive it from your own program | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
-| Build from source | this repository | `.\build.bat` |
+| macOS CLI | `chotu-tts-macos-arm64.tar.gz` or `chotu-tts-macos-x64.tar.gz` | `./chotu_tts` in the extracted folder |
+| Linux CLI | `chotu-tts-linux-x64.tar.gz` or `chotu-tts-linux-arm64.tar.gz` | `./chotu_tts` in the extracted folder |
+| Build from source | this repository | `.\build.bat` or `./build.sh` |
 
-Download either archive from the [latest release](https://github.com/li-ming1/chotu_tts/releases/latest). These archives and the Agent skill are for Windows x64; macOS and Linux build from source. Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
+Download published builds from [Releases](https://github.com/li-ming1/chotu_tts/releases) or get `release-candidate` from a successful [Actions run](https://github.com/li-ming1/chotu_tts/actions/workflows/build.yml). Each archive carries the runner, weights, vocabulary, all eight voices and the licenses. Plain English needs eSpeak NG installed separately.
+
+On macOS or Linux, extract the matching tarball, install eSpeak NG with `brew install espeak-ng` on macOS or `sudo apt-get install espeak-ng libasound2t64` on Ubuntu 24.04, then run `./chotu_tts 'Hello, how are you?' -p -o hello.wav`. Linux playback uses the default ALSA output. Omit `-p` for file output alone.
 
 ## Start here
 

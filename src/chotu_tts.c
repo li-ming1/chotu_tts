@@ -453,6 +453,17 @@ static void wav_close(Wav* w)
 }
 
 /* =============================== player =============================== */
+/* A stalled device must not block WAV generation or a resident server forever.
+   Normal buffers are 50 ms. Bound each wait for progress, not the utterance. */
+#define PLAY_TIMEOUT_S 5.0
+static int playback_failed;
+
+static void player_error(const char* message)
+{
+    fprintf(stderr, "chotu_tts: playback failed: %s\n", message);
+    playback_failed = 1;
+}
+
 #ifdef _WIN32
 /* waveOut with PL_BUF rotating buffers.  A full buffer is handed to the driver
    and we move on; only when we come back around to a buffer that is still
@@ -510,21 +521,31 @@ static void player_flush(Player* p)
     h = &p->hdr[p->cur];
     h->dwFlags = 0;
     h->dwBufferLength = (DWORD)(p->fill * 2);
-    if (waveOutPrepareHeader(p->hwo, h, sizeof *h) == MMSYSERR_NOERROR &&
-        waveOutWrite(p->hwo, h, sizeof *h) == MMSYSERR_NOERROR)
-        p->used[p->cur] = 1;
+    if (waveOutPrepareHeader(p->hwo, h, sizeof *h) != MMSYSERR_NOERROR ||
+        waveOutWrite(p->hwo, h, sizeof *h) != MMSYSERR_NOERROR) {
+        waveOutUnprepareHeader(p->hwo, h, sizeof *h);
+        player_error("waveOut submission");
+        player_stop(p);
+        return;
+    }
+    p->used[p->cur] = 1;
     p->fill = 0;
     p->cur = (p->cur + 1) % PL_BUF;
 
     h = &p->hdr[p->cur];
     if (p->used[p->cur]) {
+        double deadline = now_s() + PLAY_TIMEOUT_S;
         while (!(h->dwFlags & WHDR_DONE)) {
+            if (now_s() >= deadline) {
+                player_error("waveOut buffer timeout");
+                player_stop(p);
+                return;
+            }
             /* The driver holds up to PL_BUF buffers; waiting for one to drain is the
                longest we can go deaf, so poll the control socket here too.  That takes
                @stop latency from a whole model chunk down to a single buffer. */
             if (pump_pending()) {
                 g_preempt = 1;
-                player_stop(p);
                 return;
             }
             /* Check for control commands during a long buffer, even without a callback. */
@@ -551,7 +572,7 @@ static void player_stop(Player* p)
 
 static void player_write(Player* p, const int16_t* s, size_t n)
 {
-    while (n) {
+    while (n && !playback_failed) {
         if (g_preempt) return;          /* @stop already drained the queue: drop the rest */
         size_t room = p->cap - p->fill;
         size_t take = n < room ? n : room;
@@ -567,9 +588,16 @@ static void player_close(Player* p)
 {
     if (!p->hwo) return;
     player_flush(p);                /* the tail, possibly shorter than cap */
+    double deadline = now_s() + PLAY_TIMEOUT_S;
     for (int i = 0; i < PL_BUF; i++) {
         if (!p->used[i]) continue;
-        while (!(p->hdr[i].dwFlags & WHDR_DONE)) WaitForSingleObject(p->ready, 100);
+        while (!(p->hdr[i].dwFlags & WHDR_DONE) && now_s() < deadline)
+            WaitForSingleObject(p->ready, 100);
+        if (!(p->hdr[i].dwFlags & WHDR_DONE)) {
+            player_error("waveOut drain timeout");
+            player_stop(p);
+            break;
+        }
         waveOutUnprepareHeader(p->hwo, &p->hdr[i], sizeof(WAVEHDR));
         p->used[i] = 0;
     }
@@ -582,6 +610,12 @@ static void player_close(Player* p)
 
 static int player_is_open(const Player* p) { return p->hwo != NULL; }
 #else
+static void player_pause(void)
+{
+    struct timespec ts = {0, 2000000};
+    nanosleep(&ts, NULL);
+}
+
 #ifdef __APPLE__
 /* AudioQueue playback comes from AudioToolbox.framework (see build.sh). */
 #define PL_BUF 3
@@ -610,7 +644,7 @@ static void aq_ready(void* user, AudioQueueRef q, AudioQueueBufferRef b)
 static int player_open(Player* p)
 {
     memset(p, 0, sizeof *p);
-    pthread_mutex_init(&p->mu, NULL);
+    if (pthread_mutex_init(&p->mu, NULL) != 0) return 0;
     AudioStreamBasicDescription f;
     memset(&f, 0, sizeof f);
     f.mSampleRate = SR;
@@ -621,40 +655,42 @@ static int player_open(Player* p)
     f.mBytesPerFrame = 2;
     f.mChannelsPerFrame = 1;
     f.mBitsPerChannel = 16;
-    if (AudioQueueNewOutput(&f, aq_ready, p, NULL, NULL, 0, &p->q) != noErr) return 0;
+    if (AudioQueueNewOutput(&f, aq_ready, p, NULL, NULL, 0, &p->q) != noErr) goto failed;
     p->cap = SR / 20;
     for (int i = 0; i < PL_BUF; i++) {
-        if (AudioQueueAllocateBuffer(p->q, (UInt32)(p->cap * 2), &p->buf[i]) != noErr) {
-            AudioQueueDispose(p->q, true);
-            p->q = NULL;
-            return 0;
-        }
+        if (AudioQueueAllocateBuffer(p->q, (UInt32)(p->cap * 2), &p->buf[i]) != noErr)
+            goto failed;
         p->done[i] = 1;
     }
-    if (AudioQueueStart(p->q, NULL) != noErr) {
-        AudioQueueDispose(p->q, true);
-        p->q = NULL;
-        return 0;
-    }
+    if (AudioQueueStart(p->q, NULL) != noErr) goto failed;
     p->active = 1;
     return 1;
+failed:
+    if (p->q) AudioQueueDispose(p->q, true);
+    p->q = NULL;
+    pthread_mutex_destroy(&p->mu);
+    return 0;
 }
 
 static int player_wait_slot(Player* p, int idx)
 {
+    double deadline = now_s() + PLAY_TIMEOUT_S;
     for (;;) {
         pthread_mutex_lock(&p->mu);
         int ready = p->done[idx];
         pthread_mutex_unlock(&p->mu);
         if (ready) return 1;
         if (g_preempt) return 0;
-        if (pump_pending()) {
-            g_preempt = 1;
-            player_stop(p);
+        if (now_s() >= deadline) {
+            player_error("AudioQueue buffer timeout");
+            p->active = 0;
             return 0;
         }
-        struct timespec ts = {0, 2000000};
-        nanosleep(&ts, NULL);
+        if (pump_pending()) {
+            g_preempt = 1;
+            return 0;
+        }
+        player_pause();
     }
 }
 
@@ -669,9 +705,8 @@ static void player_flush(Player* p)
     p->done[idx] = 0;
     pthread_mutex_unlock(&p->mu);
     if (AudioQueueEnqueueBuffer(p->q, b, 0, NULL) != noErr) {
-        pthread_mutex_lock(&p->mu);
-        p->done[idx] = 1;
-        pthread_mutex_unlock(&p->mu);
+        player_error("AudioQueue enqueue");
+        p->active = 0;
         p->fill = 0;
         return;
     }
@@ -683,14 +718,20 @@ static void player_flush(Player* p)
 static void player_stop(Player* p)
 {
     if (!p->active) return;
-    AudioQueueStop(p->q, true);
-    AudioQueueReset(p->q);
+    if (AudioQueueStop(p->q, true) != noErr) {
+        player_error("AudioQueue stop");
+        p->active = 0;
+        return;
+    }
     pthread_mutex_lock(&p->mu);
     for (int i = 0; i < PL_BUF; i++) p->done[i] = 1;
     pthread_mutex_unlock(&p->mu);
     p->fill = 0;
     p->cur = 0;
-    if (AudioQueueStart(p->q, NULL) != noErr) p->active = 0;
+    if (AudioQueueStart(p->q, NULL) != noErr) {
+        player_error("AudioQueue restart");
+        p->active = 0;
+    }
 }
 
 static void player_write(Player* p, const int16_t* s, size_t n)
@@ -711,19 +752,20 @@ static void player_write(Player* p, const int16_t* s, size_t n)
 
 static void player_close(Player* p)
 {
-    if (!p->active) return;
+    if (!p->q) return;
     if (p->fill && !g_preempt) player_flush(p);
-    for (int i = 0; i < PL_BUF; i++) {
-        for (;;) {
-            pthread_mutex_lock(&p->mu);
-            int ready = p->done[i];
-            pthread_mutex_unlock(&p->mu);
-            if (ready) break;
-            struct timespec ts = {0, 2000000};
-            nanosleep(&ts, NULL);
+    /* Returned buffers can still have samples in the device. Drain before disposal. */
+    if (p->active && !g_preempt) {
+        double deadline = now_s() + PLAY_TIMEOUT_S;
+        OSStatus status = AudioQueueStop(p->q, false);
+        UInt32 running = 1;
+        while (!status && running && now_s() < deadline) {
+            player_pause();
+            UInt32 size = sizeof running;
+            status = AudioQueueGetProperty(p->q, kAudioQueueProperty_IsRunning, &running, &size);
         }
+        if (status || running) player_error("AudioQueue drain failed or timed out");
     }
-    AudioQueueStop(p->q, true);
     AudioQueueDispose(p->q, true);
     p->q = NULL;
     p->active = 0;
@@ -734,7 +776,6 @@ static int player_is_open(const Player* p) { return p && p->active; }
 #else
 /* ALSA through dlopen so the binary carries no build-time dependency. */
 typedef struct _snd_pcm snd_pcm_t;
-#define PL_BUF 3
 typedef struct {
     void* lib;
     snd_pcm_t* pcm;
@@ -760,7 +801,6 @@ static int player_open(Player* p)
     p->lib = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!p->lib) p->lib = dlopen("libasound.so", RTLD_NOW | RTLD_LOCAL);
     if (!p->lib) return 0;
-#define ALSA_SYM(field, name) p->field = (void*)dlsym(p->lib, name)
     p->snd_open = (int(*)(snd_pcm_t**, const char*, int, int))(void*)dlsym(p->lib, "snd_pcm_open");
     p->snd_set_params = (int(*)(snd_pcm_t*, int, int, unsigned, unsigned, int, unsigned))(void*)dlsym(p->lib, "snd_pcm_set_params");
     p->snd_writei = (long(*)(snd_pcm_t*, const void*, unsigned long))(void*)dlsym(p->lib, "snd_pcm_writei");
@@ -768,28 +808,34 @@ static int player_open(Player* p)
     p->snd_drop = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_drop");
     p->snd_drain = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_drain");
     p->snd_close = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_close");
-#undef ALSA_SYM
     if (!p->snd_open || !p->snd_set_params || !p->snd_writei ||
         !p->snd_prepare || !p->snd_drop || !p->snd_drain || !p->snd_close)
-        return 0;
-    if (p->snd_open(&p->pcm, "default", 0, 0) < 0) return 0;
+        goto failed;
+    /* SND_PCM_NONBLOCK lets us poll controls and enforce a deadline on stalled writes. */
+    if (p->snd_open(&p->pcm, "default", 0, 1) < 0) goto failed;
     /* S16_LE=2, RW_INTERLEAVED=3, mono=1, rate=SR, soft_resample=1, 50 ms latency */
     if (p->snd_set_params(p->pcm, 2, 3, 1, SR, 1, 50000) < 0) {
         p->snd_close(p->pcm);
         p->pcm = NULL;
-        return 0;
+        goto failed;
     }
     p->cap = SR / 20;
     p->mem = xmalloc(p->cap * sizeof *p->mem);
     p->active = 1;
     return 1;
+failed:
+    dlclose(p->lib);
+    p->lib = NULL;
+    return 0;
 }
 
 static void player_stop(Player* p)
 {
     if (!p->active || !p->pcm) return;
-    p->snd_drop(p->pcm);
-    p->snd_prepare(p->pcm);
+    if (p->snd_drop(p->pcm) < 0 || p->snd_prepare(p->pcm) < 0) {
+        player_error("ALSA restart");
+        p->active = 0;
+    }
     p->fill = 0;
 }
 
@@ -797,35 +843,41 @@ static void player_flush(Player* p)
 {
     if (!p->active || !p->fill) return;
     size_t off = 0;
+    double deadline = now_s() + PLAY_TIMEOUT_S;
     while (off < p->fill) {
         if (g_preempt) return;
         if (pump_pending()) {
             g_preempt = 1;
-            player_stop(p);
             return;
         }
-        long w = p->snd_writei(p->pcm, p->mem + off, (unsigned long)(p->fill - off));
-        if (w < 0) {
-            if (w == -EAGAIN) {
-                struct timespec ts = {0, 1000000};
-                nanosleep(&ts, NULL);
-                continue;
-            }
-            if (w == -EPIPE || w == -ESTRPIPE) {
-                p->snd_prepare(p->pcm);
-                continue;
-            }
+        if (now_s() >= deadline) {
+            player_error("ALSA write timeout");
+            p->active = 0;
             break;
         }
-        if (w == 0) break;
+        long w = p->snd_writei(p->pcm, p->mem + off, (unsigned long)(p->fill - off));
+        if (w == -EAGAIN || w == -EINTR || w == 0) {
+            player_pause();
+            continue;
+        }
+        if (w < 0) {
+            if ((w == -EPIPE || w == -ESTRPIPE) && p->snd_prepare(p->pcm) >= 0) {
+                player_pause();
+                continue;
+            }
+            player_error("ALSA write");
+            p->active = 0;
+            break;
+        }
         off += (size_t)w;
+        deadline = now_s() + PLAY_TIMEOUT_S;
     }
     p->fill = 0;
 }
 
 static void player_write(Player* p, const int16_t* s, size_t n)
 {
-    while (n) {
+    while (n && p->active) {
         if (g_preempt) return;
         size_t room = p->cap - p->fill;
         size_t take = n < room ? n : room;
@@ -839,9 +891,18 @@ static void player_write(Player* p, const int16_t* s, size_t n)
 
 static void player_close(Player* p)
 {
-    if (!p->active) return;
+    if (!p->lib) return;
     if (p->fill && !g_preempt) player_flush(p);
-    if (!g_preempt) p->snd_drain(p->pcm);
+    if (p->active && !g_preempt) {
+        double deadline = now_s() + PLAY_TIMEOUT_S;
+        int status;
+        do {
+            status = p->snd_drain(p->pcm);
+            if (status != -EAGAIN) break;
+            player_pause();
+        } while (now_s() < deadline);
+        if (status < 0) player_error("ALSA drain failed or timed out");
+    }
     p->snd_drop(p->pcm);
     p->snd_close(p->pcm);
     dlclose(p->lib);
@@ -1612,10 +1673,12 @@ int main(int argc, char** argv)
             out ? out : "playback", n_steps, sec, cpu * 1000.0, wall * 1000.0,
             sec ? cpu / sec : 0, cpu ? sec / cpu : 0);
     player_close(&ply);                /* let the tail finish instead of cutting it */
+    if (play && !quiet && !playback_failed && total_samples && !g_preempt)
+        fprintf(stderr, "[play] drained\n");
     free(owned);
     free(m.samples);
     eng_close(m.engine);
     free(m.weights);
     free(ids);
-    return 0;
+    return playback_failed ? 1 : 0;
 }
