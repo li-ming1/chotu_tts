@@ -86,7 +86,10 @@ class NativeRelease(unittest.TestCase):
                             self.assertTrue(entry.isfile())
                             self.assertTrue(entry.name.startswith(base + '/'))
                             self.assertNotIn('..', Path(entry.name).parts)
-                        archive.extractall(work)
+                        if hasattr(tarfile, 'data_filter'):
+                            archive.extractall(work, filter='data')
+                        else:
+                            archive.extractall(work)
                 runtime = work / base
                 self.assertTrue(check_sums(runtime))
                 exe = runtime / ('chotu_tts.exe' if os.name == 'nt' else 'chotu_tts')

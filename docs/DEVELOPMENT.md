@@ -32,7 +32,7 @@ fc.exe /b model.weights rebuilt.weights
 以下是开发时使用的离线参考测试。`--strict` 比较流式输出，绝对误差上限 `1e-4`。
 
 ```powershell
-python -m pip install onnxruntime
+python -m pip install numpy==2.5.2 onnxruntime==1.31.0
 ./build.sh engine_test        # Windows: .\build.bat engine_test
 python tools/test_engine.py --strict
 ```
