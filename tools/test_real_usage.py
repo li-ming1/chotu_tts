@@ -1,11 +1,13 @@
 """Black-box acceptance checks for the real user paths of Chotu-TTS.
 
 These checks intentionally exercise the executable instead of individual kernels.
-Run them after ``build.bat`` from the project root.
+Run them after ``build.bat`` or ``./build.sh`` from the project root.
 """
 
 from array import array
 from pathlib import Path
+import ctypes.util
+import os
 import shutil
 import socket
 import subprocess
@@ -16,12 +18,26 @@ import unittest
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / "chotu_tts.exe"
+EXE = ROOT / ('chotu_tts.exe' if os.name == 'nt' else 'chotu_tts')
 IPA = "həlˈoʊ wˈɜːld, ðɪs ɪz ə tˈɛst ʌv sˈɪmpəl spˈiːtʃ."
 VOICES = ("af_heart", "af_bella", "af_nicole", "am_adam",
           "am_fenrir", "am_michael", "bf_emma", "bm_lewis")
-NEEDS_ESPEAK = unittest.skipUnless((ROOT / "espeak-ng.dll").exists(),
-                                   "run tools/setup-english.ps1 for plain text")
+
+
+def _has_espeak():
+    if os.name == "nt":
+        return (ROOT / "espeak-ng.dll").exists()
+    if ctypes.util.find_library("espeak-ng"):
+        return True
+    return any(Path(p).exists() for p in (
+        "/opt/homebrew/lib/libespeak-ng.dylib", "/opt/homebrew/lib/libespeak-ng.1.dylib",
+        "/usr/local/lib/libespeak-ng.dylib", "/usr/local/lib/libespeak-ng.1.dylib",
+        "/usr/lib/x86_64-linux-gnu/libespeak-ng.so.1",
+        "/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1", "/usr/lib/libespeak-ng.so.1"))
+
+
+NEEDS_ESPEAK = unittest.skipUnless(
+    _has_espeak(), "run tools/setup-english.ps1 or install espeak-ng for plain text")
 
 
 def wav_stats(path: Path):
@@ -57,12 +73,12 @@ def run_exe(exe: Path, args, *, cwd: Path, input_text: str | None = None, timeou
 
 
 def copy_runtime(folder: Path, *, voices=("af_heart",), espeak=False):
-    shutil.copyfile(EXE, folder / EXE.name)
+    shutil.copy2(EXE, folder / EXE.name)
     for name in ("vocab.json", "model.weights"):
         shutil.copyfile(ROOT / name, folder / name)
     for voice in voices:
         shutil.copyfile(ROOT / f"{voice}.bin", folder / f"{voice}.bin")
-    if espeak:
+    if espeak and os.name == "nt":
         shutil.copyfile(ROOT / "espeak-ng.dll", folder / "espeak-ng.dll")
         shutil.copytree(ROOT / "espeak-ng-data", folder / "espeak-ng-data")
 
@@ -89,7 +105,7 @@ def finish_socket(sock: socket.socket):
 
 class RealUsage(unittest.TestCase):
     @NEEDS_ESPEAK
-    def test_windows_paths(self):
+    def test_unicode_paths(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             folder = root / "本地语音 English"
@@ -261,17 +277,18 @@ class RealUsage(unittest.TestCase):
     def test_missing_runtime_files_have_actionable_errors(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
-            shutil.copyfile(EXE, folder / EXE.name)
+            shutil.copy2(EXE, folder / EXE.name)
             shutil.copyfile(ROOT / "vocab.json", folder / "vocab.json")
             proc, log = run_exe(folder / EXE.name, ["--ipa", IPA], cwd=folder)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("extract_weights.py", log)
 
-            copy_runtime(folder, espeak=False)
-            (folder / "espeak-ng.dll").unlink(missing_ok=True)
-            proc, log = run_exe(folder / EXE.name, ["hello world"], cwd=folder)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("--ipa", log)
+            if os.name == "nt":
+                copy_runtime(folder, espeak=False)
+                (folder / "espeak-ng.dll").unlink(missing_ok=True)
+                proc, log = run_exe(folder / EXE.name, ["hello world"], cwd=folder)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("--ipa", log)
 
     @staticmethod
     def _free_port():

@@ -1,6 +1,6 @@
 # 构建、验证和打包
 
-以下命令在源码根目录的 PowerShell 里执行。Windows x64 下使用 MinGW-w64 GCC，或在配置好 MSVC 的 x64 开发者终端执行 `build.bat`。脚本优先选用 PATH 中的 GCC。本地预发布使用 GCC 15.2.0。
+以下命令在源码根目录执行。Windows x64 使用 PowerShell：MinGW-w64 GCC，或在配置好 MSVC 的 x64 开发者终端执行 `build.bat`，脚本优先选用 PATH 中的 GCC。本地预发布使用 GCC 15.2.0。macOS/Linux 在 POSIX shell 中执行 `./build.sh`，普通英文需安装 `espeak-ng`（macOS：`brew install espeak-ng`，Debian/Ubuntu：`sudo apt-get install espeak-ng`）。
 
 ## 构建与测试
 
@@ -11,7 +11,7 @@
 python -m unittest tools.test_cli tools.test_real_usage tools.test_release
 ```
 
-IPA 示例应生成 24 kHz、14,400 采样的单声道 WAV。英文前端可[离线安装](QUICKSTART.md)。三组黑盒测试使用 Python 3.10+ 标准库，发布测试还会启动 Windows PowerShell 5.1。未安装英文前端时，依赖纯文本的三个用例自动跳过。`python tools\benchmark.py --runs 5` 测固定 IPA 输入的推理耗时，追加 `--scalar` 可测标量路径。
+IPA 示例应生成 24 kHz、14,400 采样的单声道 WAV。英文前端可[离线安装](QUICKSTART.md)。三组黑盒测试使用 Python 3.10+ 标准库，发布测试还会启动 Windows PowerShell 5.1（仅 Windows 运行，其他平台跳过）。未安装英文前端时，依赖纯文本的三个用例自动跳过。`python tools/benchmark.py --runs 5` 测固定 IPA 输入的推理耗时，追加 `--scalar` 可测标量路径。macOS/Linux 上对应命令为 `./build.sh`、`./chotu_tts` 和 `python3 -m unittest ...`；发布打包 `tools/package.ps1` 仍只针对 Windows。CI 在 macOS 和 Linux 上用 `CFLAGS=-DCHOTU_NO_SIMD OUT=chotu_tts_scalar ./build.sh` 另编标量二进制，与 SIMD 输出逐字节比较。
 
 ## 模型和数值回归
 
@@ -31,8 +31,8 @@ fc.exe /b model.weights rebuilt.weights
 
 ```powershell
 python -m pip install onnxruntime
-.\build.bat engine_test
-python tools\test_engine.py --strict
+./build.sh engine_test        # Windows: .\build.bat engine_test
+python tools/test_engine.py --strict
 ```
 
 修改图转换器或内核时，在独立副本执行 `python tools\onnx2c.py --fixtures`。它会重写 `src/model_plan.c`、`model.weights`，同时生成逐节点参考数据。再运行 `.\build.bat engine_test` 和 `python tools\test_engine.py --kernels` 检查各个节点。更新上游版本时同步核对许可、文件清单、`NOTICE` 和打包脚本的权重校验值。

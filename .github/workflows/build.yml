@@ -1,4 +1,4 @@
-name: windows
+name: build
 
 on:
   push:
@@ -10,7 +10,23 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build: .\build.bat
+            english: .\tools\setup-english.ps1
+          - os: macos-latest
+            build: ./build.sh
+            english: brew install espeak-ng
+          - os: ubuntu-latest
+            build: ./build.sh
+            english: sudo apt-get update && sudo apt-get install -y espeak-ng
+          - os: ubuntu-24.04-arm
+            build: ./build.sh
+            english: sudo apt-get update && sudo apt-get install -y espeak-ng
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
@@ -19,10 +35,20 @@ jobs:
           python-version: '3.12'
 
       - name: Build
-        run: .\build.bat
+        run: ${{ matrix.build }}
 
       - name: Install the English front end
-        run: .\tools\setup-english.ps1
+        run: ${{ matrix.english }}
 
       - name: Test
         run: python -m unittest tools.test_cli tools.test_real_usage tools.test_release
+
+      - name: Compare SIMD and scalar output
+        if: runner.os != 'Windows'
+        env:
+          IPA: "həlˈoʊ wˈɜːld, ðɪs ɪz ə tˈɛst ʌv sˈɪmpəl spˈiːtʃ."
+        run: |
+          CFLAGS=-DCHOTU_NO_SIMD OUT=chotu_tts_scalar ./build.sh
+          ./chotu_tts --ipa "$IPA" -q -o simd.wav
+          ./chotu_tts_scalar --ipa "$IPA" -q -o scalar.wav
+          python -c "import sys; a=open('simd.wav','rb').read(); b=open('scalar.wav','rb').read(); print('bytes', len(a), len(b), 'identical', a == b); sys.exit(a != b)"

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Windows x64 上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-TTS v0.3，可边合成边播放，也能把声音保存为 24 kHz、16 位单声道 WAV。提供八个音色，运行时无需 Python、ONNX Runtime 或云服务。
+Windows x64、macOS 和 Linux 源码上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-TTS v0.3，可边合成边播放，也能把声音保存为 24 kHz、16 位单声道 WAV。提供八个音色，运行时无需 Python、ONNX Runtime 或云服务。
 
 | 用途 | 选择 | 入口 |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ Windows x64 上的本地英文朗读工具。C11 引擎在 CPU 上运行 Chotu-T
 | 播放、导出 WAV、接入自己的程序 | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
 | 从源码构建 | 项目根目录 | `.\build.bat` |
 
-两个 ZIP 都从 [最新发布](https://github.com/li-ming1/chotu_tts/releases/latest) 下载，都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
+两个 ZIP 都从 [最新发布](https://github.com/li-ming1/chotu_tts/releases/latest) 下载，面向 Windows x64；macOS 和 Linux 从源码构建。两个包都带有运行器、权重、词表、八个音色和许可。选一个即可。普通英文需要单独安装 eSpeak NG，首次安装从 PyPI 下载约 9 MB 并校验 SHA-256，之后可离线使用。以下示例使用 PowerShell。
 
 ## 从这里开始
 
@@ -37,7 +37,7 @@ CLI 包从下载到出声：
 | 启动 | 10 毫秒以内 |
 | 输出 | 24 kHz、16 位单声道 |
 
-21 秒的语音用 1.2 秒 CPU 时间合成，6 秒的句子约 0.4 秒。核心频率更高时按比例变快。CPU 支持 AVX2 时走向量指令，否则退回标量实现，老机器也能跑，只是慢些。每次运行都会打印 `[startup]`、`[first]` 和 `[RTF]` 三项自己的实测值，可自行核对。
+21 秒的语音用 1.2 秒 CPU 时间合成，6 秒的句子约 0.4 秒。核心频率更高时按比例变快。x86 上走向量 AVX2，ARM 上走 NEON，都没有时退回可移植标量实现，老机器也能跑，只是慢些。每次运行都会打印 `[startup]`、`[first]` 和 `[RTF]` 三项自己的实测值，可自行核对。
 
 上游模型卡对同一份权重给出最高 125 倍实时的数据，那是在另一台机器上测的：对方核心远高于 1.7 GHz，而且本实现把 int8 权重放宽成 int16 成对存储，每帧要多搬一倍字节。同样输入下 AVX2 内核比标量回退快 6.6 倍，能拿的速度已经拿了。
 
@@ -98,7 +98,17 @@ $say = Join-Path $skills 'chotu-tts\scripts\say.ps1'
 
 ## 从源码构建
 
-在项目根目录运行 `.\build.bat`。构建脚本优先使用 MinGW-w64 GCC，也可从已配置的 MSVC x64 开发者终端调用。仓库提供 `src/model_plan.c` 和配套的 `model.weights`，构建后即可运行上面的命令行示例。源码目录也可以用 `.\tools\say.ps1 -Setup` 和 `.\tools\say.ps1 'Hello.'` 试用技能。
+在项目根目录运行 `.\build.bat`。构建脚本优先使用 MinGW-w64 GCC，也可从已配置的 MSVC x64 开发者终端调用。仓库提供 `src/model_plan.c` 和配套的 `model.weights`，构建后即可运行上面的命令行示例。源码目录也可以用 `.\tools\say.ps1 -Setup` 和 `.\tools\say.ps1 'Hello.'` 试用技能。PowerShell 技能仅支持 Windows。
+
+### macOS 和 Linux
+
+在项目根目录运行 `./build.sh`。它使用 C11 编译器、`-lpthread`、`-lm` 构建 `./chotu_tts`，Linux 还链接 `-ldl`，macOS 额外链接 AudioToolbox 用于播放。普通英文需要先安装 eSpeak NG（macOS：`brew install espeak-ng`；Debian/Ubuntu：`sudo apt-get install espeak-ng`），或直接传 `--ipa` 跳过。Python 3.10+ 仅测试时需要。`./build.sh engine_test` 可构建可选的数值测试程序。
+
+```sh
+./build.sh
+./chotu_tts 'Hello, how are you?' -p -o hello.wav
+python3 -m unittest tools.test_cli tools.test_real_usage
+```
 
 开发、回归和发布步骤见 [开发与打包](docs/DEVELOPMENT.md)。在本仓库工作的 Agent 请先读 [AGENTS.md](AGENTS.md)。
 

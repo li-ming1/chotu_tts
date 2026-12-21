@@ -41,8 +41,11 @@ Optional English front end (separate download)
 eSpeak NG is licensed under GPL-3.0-or-later. The English setup script
 obtains the Windows x64 DLL and English data from the espeakng-loader
 0.2.4 wheel on PyPI and installs them locally. The two distribution ZIPs
-exclude the DLL and data. Redistributing a local installation with these
-files requires addressing the applicable GPL and corresponding source terms.
+exclude the DLL and data. On macOS and Linux the build links no eSpeak
+code and loads an already installed system library at runtime; plain
+English requires the user to install eSpeak NG separately. Redistributing
+a local installation or bundle with these files requires addressing the
+applicable GPL and corresponding source terms.
 https://pypi.org/project/espeakng-loader/0.2.4/
 https://github.com/espeak-ng/espeak-ng#license-information
 https://github.com/espeak-ng/espeak-ng/blob/master/COPYING

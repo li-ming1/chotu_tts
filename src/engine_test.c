@@ -8,11 +8,21 @@
 #include "engine.h"
 
 #include <math.h>
+#ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void binary_stdio(void)
+{
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+}
 
 static void* slurp(const char* path, size_t* n)
 {
@@ -63,8 +73,7 @@ int main(int argc, char** argv)
     if (!e) { fprintf(stderr, "eng_open failed\n"); return 1; }
     fprintf(stderr, "engine: %s\n", eng_kernel(e));
     if (argc == 2 && !strcmp(argv[1], "stream")) {
-        _setmode(_fileno(stdin), _O_BINARY);
-        _setmode(_fileno(stdout), _O_BINARY);
+        binary_stdio();
         int32_t length;
         while (fread(&length, sizeof length, 1, stdin) == 1) {
             if (!eng_prepare(e, length)) return 1;
@@ -100,7 +109,7 @@ int main(int argc, char** argv)
     /* Feed each node the reference outputs of all of its predecessors.
        This isolates kernel errors from downstream phase and rounding drift. */
     if (argc == 2 && !strcmp(argv[1], "kernels")) {
-        _setmode(_fileno(stdin), _O_BINARY);
+        binary_stdio();
         int bad = 0;
         for (int i = 0; i < g_n_nodes; i++) {
             if (!eng_step(e, i)) return 1;

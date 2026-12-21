@@ -1,5 +1,6 @@
-"""Black-box checks for the built Windows command. Run from any directory."""
+"""Black-box checks for the built command. Run from any directory."""
 from pathlib import Path
+import ctypes.util
 import os
 import shutil
 import socket
@@ -10,9 +11,23 @@ import unittest
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / 'chotu_tts.exe'
-NEEDS_ESPEAK = unittest.skipUnless((ROOT / 'espeak-ng.dll').exists(),
-                                   'run tools/setup-english.ps1 for plain text')
+EXE = ROOT / ('chotu_tts.exe' if os.name == 'nt' else 'chotu_tts')
+
+
+def _has_espeak():
+    if os.name == 'nt':
+        return (ROOT / 'espeak-ng.dll').exists()
+    if ctypes.util.find_library('espeak-ng'):
+        return True
+    return any(Path(p).exists() for p in (
+        '/opt/homebrew/lib/libespeak-ng.dylib', '/opt/homebrew/lib/libespeak-ng.1.dylib',
+        '/usr/local/lib/libespeak-ng.dylib', '/usr/local/lib/libespeak-ng.1.dylib',
+        '/usr/lib/x86_64-linux-gnu/libespeak-ng.so.1',
+        '/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1', '/usr/lib/libespeak-ng.so.1'))
+
+
+NEEDS_ESPEAK = unittest.skipUnless(
+    _has_espeak(), 'run tools/setup-english.ps1 or install espeak-ng for plain text')
 IPA = 'həlˈoʊ wˈɜːld, ðɪs ɪz ə tˈɛst ʌv sˈɪmpəl spˈiːtʃ.'
 
 
@@ -70,7 +85,7 @@ class Cli(unittest.TestCase):
 
     def test_portable_backend(self):
         for name in (EXE.name, 'vocab.json', 'af_heart.bin', 'am_adam.bin', 'model.weights'):
-            shutil.copyfile(ROOT / name, self.folder / name)
+            shutil.copy2(ROOT / name, self.folder / name)
         # Repeating a speaker after a change must restart all nine states.
         args = ['--ipa', '--first-chunk', '8']
         exe = self.folder / EXE.name
@@ -94,7 +109,8 @@ class Cli(unittest.TestCase):
         # including odd tail widths (40, 514, 771) and broadcast elementwise ops.
         scalar_env = {**os.environ, 'CHOTU_ENGINE_SCALAR': '1'}
         log = self.run_cli('--ipa', IPA, '-q', env=scalar_env)
-        self.assertIn('[c] scalar', log)
+        if '[c] scalar' not in log:
+            self.skipTest('scalar override is not available for this SIMD backend')
         expected = (self.folder / 'out.wav').read_bytes()
         log = self.run_cli('--ipa', IPA, '-q')
         if '[c] avx2' not in log:
@@ -103,7 +119,7 @@ class Cli(unittest.TestCase):
 
     def test_ipa_portable(self):
         for name in (EXE.name, 'vocab.json', 'af_heart.bin', 'model.weights'):
-            shutil.copyfile(ROOT / name, self.folder / name)
+            shutil.copy2(ROOT / name, self.folder / name)
         (self.folder / 'debug.bin').write_bytes(b'test')
         log = self.run_cli('--ipa', IPA, exe=self.folder / EXE.name)
         self.assertNotIn('debug', log)

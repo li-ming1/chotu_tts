@@ -5,11 +5,11 @@
  *            ids --C engine--> 24 kHz float audio --> WAV or playback
  *
  * Files next to the executable: model.weights, vocab.json, <voice>.bin.
- * Plain text also needs espeak-ng.dll and espeak-ng-data/ for G2P.
+ * Plain text also needs espeak-ng (dll/dylib/so) and espeak-ng-data/ for G2P.
  *
- * build:  build.bat
+ * build:  build.bat (Windows), ./build.sh (macOS/Linux)
  * run  :  chotu_tts.exe "hello world" -o hello.wav
- *         chotu_tts.exe --ipa "həlˈoʊ wˈɜːld" -o hello.wav
+ *         ./chotu_tts --ipa "həlˈoʊ wˈɜːld" -o hello.wav
  *
  * Streaming protocol (reverse engineered from the ONNX graph + config.json):
  *   every call feeds the next `commit` phonemes plus `halo` phonemes of right
@@ -19,16 +19,60 @@
  *
  * Use --first-chunk for latency and --chunk for subsequent commits.
  */
+#if defined(__linux__)
+#define _GNU_SOURCE
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <wchar.h>
+#include <errno.h>
+#ifdef _WIN32
 #include <winsock2.h>          /* must precede windows.h */
 #include <windows.h>
 #include <shellapi.h>
 #include <mmsystem.h>          /* waveOut, for --play */
+#else
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <pthread.h>
+#endif
+#endif
 #include "engine.h"
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#ifdef _WIN32
+typedef wchar_t path_char;
+#define PATH_BUF MAX_PATH
+#else
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define SOCKET_ERROR (-1)
+#define closesocket close
+typedef char path_char;
+#define PATH_BUF PATH_MAX
+#endif
 
 #define SR          24000          /* config.json: sample_rate */
 #define HOP         300            /* config.json: hop_80hz (80 Hz frame) */
@@ -59,8 +103,9 @@ static void* xrealloc(void* p, size_t n)
 /* Resolve the caller's output path first. eSpeak NG opens dictionaries using
  * narrow fopen, so give it an ASCII relative path inside the runtime directory
  * even when the parent folder is outside the Windows ANSI code page. */
-static void enter_runtime_dir(const char* output, wchar_t* wav_path)
+static void enter_runtime_dir(const char* output, path_char* wav_path)
 {
+#ifdef _WIN32
     wchar_t path[MAX_PATH];
     if (output) {
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, output, -1, path, MAX_PATH))
@@ -74,6 +119,35 @@ static void enter_runtime_dir(const char* output, wchar_t* wav_path)
     if (!slash) die("invalid executable path");
     slash[1] = 0;
     if (!SetCurrentDirectoryW(path)) die("cannot enter the runtime directory");
+#else
+    if (output) {
+        if (output[0] == '/') {
+            if (strlen(output) >= PATH_MAX) die("invalid or too long WAV path");
+            strcpy(wav_path, output);
+        } else {
+            char cwd[PATH_MAX];
+            if (!getcwd(cwd, sizeof cwd)) die("cannot resolve WAV path");
+            if (snprintf(wav_path, PATH_MAX, "%s/%s", cwd, output) >= PATH_MAX)
+                die("invalid or too long WAV path");
+        }
+    }
+    char exe[PATH_MAX], resolved[PATH_MAX];
+#ifdef __APPLE__
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0 || !realpath(exe, resolved))
+        die("cannot resolve executable path");
+#else
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) die("cannot resolve executable path");
+    exe[n] = 0;
+    if (!realpath(exe, resolved)) die("cannot resolve executable path");
+#endif
+    char* slash = strrchr(resolved, '/');
+    if (!slash) die("invalid executable path");
+    if (slash == resolved) slash[1] = 0;
+    else *slash = 0;
+    if (chdir(resolved) != 0) die("cannot enter the runtime directory");
+#endif
 }
 
 /* ============================== vocab ============================== */
@@ -165,6 +239,7 @@ static int ipa_to_ids(const char* ipa, int64_t* out, int cap)
 }
 
 /* ================================ clock ================================ */
+#ifdef _WIN32
 /* GetTickCount64 only has ~15.6 ms resolution, useless for a 5 ms model call.
  * Wall clock is also unusable for tuning on a loaded desktop, so the benchmark
  * number is this process's own CPU time (immune to other processes). */
@@ -188,17 +263,38 @@ static double proc_cpu_s(void)
     U.HighPart = u.dwHighDateTime;
     return (double)(K.QuadPart + U.QuadPart) / 1e7;   /* 100 ns ticks */
 }
+#else
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static double proc_cpu_s(void)
+{
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru)) return 0.0;
+    return (double)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+           (double)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1e-6;
+}
+#endif
 
 /* ============================ espeak-ng G2P ============================ */
 #define ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS 2
 #define ESPEAK_CHARS_UTF8 1
 #define ESPEAK_PHONEMES_IPA 0x02
 
+#ifdef _WIN32
 typedef const char*(__cdecl * ttp_t)(const void**, int, int);
+#else
+typedef const char*(* ttp_t)(const void**, int, int);
+#endif
 
 static ttp_t g_ttp;                    /* espeak's init costs ~100 ms and reloads its
                                           dictionary, so do it once, not per sentence */
 
+#ifdef _WIN32
 static void espeak_load(void)
 {
     if (g_ttp) return;
@@ -218,6 +314,53 @@ static void espeak_load(void)
         die("espeak_Initialize failed (is espeak-ng-data\\ next to the exe?)");
     if (ep_voice("en-us") != 0) fprintf(stderr, "[espeak] voice en-us unavailable, using default\n");
 }
+#else
+static void espeak_load(void)
+{
+    if (g_ttp) return;
+    static const char* const names[] = {
+        "./libespeak-ng.dylib", "libespeak-ng.dylib",
+        "/opt/homebrew/lib/libespeak-ng.1.dylib", "/opt/homebrew/lib/libespeak-ng.dylib",
+        "/usr/local/lib/libespeak-ng.1.dylib", "/usr/local/lib/libespeak-ng.dylib",
+        "/opt/local/lib/libespeak-ng.1.dylib", "/opt/local/lib/libespeak-ng.dylib",
+        "./libespeak-ng.so", "./libespeak-ng.so.1", "libespeak-ng.so.1", "libespeak-ng.so",
+        "/usr/lib/x86_64-linux-gnu/libespeak-ng.so.1",
+        "/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1",
+        "/usr/lib64/libespeak-ng.so.1", "/usr/lib/libespeak-ng.so.1",
+        "/usr/local/lib/libespeak-ng.so.1", NULL
+    };
+    void* h = NULL;
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+        die("cannot load libespeak-ng (install espeak-ng, or pass IPA directly with --ipa)");
+
+    typedef int(*init_t)(int, int, const char*, int);
+    typedef int(*voice_t)(const char*);
+    init_t ep_init = (init_t)(void*)dlsym(h, "espeak_Initialize");
+    voice_t ep_voice = (voice_t)(void*)dlsym(h, "espeak_SetVoiceByName");
+    g_ttp = (ttp_t)(void*)dlsym(h, "espeak_TextToPhonemes");
+    if (!ep_init || !ep_voice || !g_ttp) die("libespeak-ng is missing expected exports");
+
+    static const char* const data_dirs[] = {
+        "espeak-ng-data", "/opt/homebrew/share/espeak-ng-data",
+        "/usr/local/share/espeak-ng-data", "/opt/local/share/espeak-ng-data",
+        "/usr/share/espeak-ng-data", "/usr/lib/espeak-ng-data",
+        "/usr/lib64/espeak-ng-data", "/usr/lib/x86_64-linux-gnu/espeak-ng-data",
+        "/usr/lib/aarch64-linux-gnu/espeak-ng-data",
+        "/usr/local/lib/espeak-ng-data", NULL
+    };
+    const char* data = NULL;
+    for (int i = 0; data_dirs[i] && !data; i++) {
+        char probe[PATH_MAX];
+        int plen = snprintf(probe, sizeof probe, "%s/phontab", data_dirs[i]);
+        if (plen > 0 && plen < (int)sizeof probe && access(probe, R_OK) == 0)
+            data = data_dirs[i];
+    }
+    if (ep_init(ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS, 0, data, 0) <= 0)
+        die("espeak_Initialize failed (install espeak-ng-data)");
+    if (ep_voice("en-us") != 0) fprintf(stderr, "[espeak] voice en-us unavailable, using default\n");
+}
+#endif
 
 static char* text_to_ipa(const char* text)
 {
@@ -252,13 +395,21 @@ typedef struct {
 static void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 
-static void wav_open(Wav* w, const wchar_t* path)
+static void wav_open(Wav* w, const path_char* path)
 {
+#ifdef _WIN32
     w->f = _wfopen(path, L"wb");
     if (!w->f) {
         fprintf(stderr, "chotu_tts: cannot write %ls\n", path);
         exit(1);
     }
+#else
+    w->f = fopen(path, "wb");
+    if (!w->f) {
+        fprintf(stderr, "chotu_tts: cannot write %s\n", path);
+        exit(1);
+    }
+#endif
     w->frames = 0;
     uint8_t h[44] = { 0 };
     memcpy(h, "RIFF", 4);
@@ -302,6 +453,7 @@ static void wav_close(Wav* w)
 }
 
 /* =============================== player =============================== */
+#ifdef _WIN32
 /* waveOut with PL_BUF rotating buffers.  A full buffer is handed to the driver
    and we move on; only when we come back around to a buffer that is still
    playing do we wait for it.  So the model runs ahead by PL_BUF * cap samples
@@ -428,6 +580,279 @@ static void player_close(Player* p)
     p->mem = NULL;
 }
 
+static int player_is_open(const Player* p) { return p->hwo != NULL; }
+#else
+#ifdef __APPLE__
+/* AudioQueue playback comes from AudioToolbox.framework (see build.sh). */
+#define PL_BUF 3
+typedef struct {
+    AudioQueueRef q;
+    AudioQueueBufferRef buf[PL_BUF];
+    unsigned char done[PL_BUF];
+    size_t cap, fill;
+    int cur, active;
+    pthread_mutex_t mu;
+} Player;
+
+static int g_preempt;
+static int pump_pending(void);
+static void player_stop(Player* p);
+
+static void aq_ready(void* user, AudioQueueRef q, AudioQueueBufferRef b)
+{
+    (void)q;
+    Player* p = (Player*)user;
+    pthread_mutex_lock(&p->mu);
+    for (int i = 0; i < PL_BUF; i++) if (p->buf[i] == b) p->done[i] = 1;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static int player_open(Player* p)
+{
+    memset(p, 0, sizeof *p);
+    pthread_mutex_init(&p->mu, NULL);
+    AudioStreamBasicDescription f;
+    memset(&f, 0, sizeof f);
+    f.mSampleRate = SR;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    f.mBytesPerPacket = 2;
+    f.mFramesPerPacket = 1;
+    f.mBytesPerFrame = 2;
+    f.mChannelsPerFrame = 1;
+    f.mBitsPerChannel = 16;
+    if (AudioQueueNewOutput(&f, aq_ready, p, NULL, NULL, 0, &p->q) != noErr) return 0;
+    p->cap = SR / 20;
+    for (int i = 0; i < PL_BUF; i++) {
+        if (AudioQueueAllocateBuffer(p->q, (UInt32)(p->cap * 2), &p->buf[i]) != noErr) {
+            AudioQueueDispose(p->q, true);
+            p->q = NULL;
+            return 0;
+        }
+        p->done[i] = 1;
+    }
+    if (AudioQueueStart(p->q, NULL) != noErr) {
+        AudioQueueDispose(p->q, true);
+        p->q = NULL;
+        return 0;
+    }
+    p->active = 1;
+    return 1;
+}
+
+static int player_wait_slot(Player* p, int idx)
+{
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        int ready = p->done[idx];
+        pthread_mutex_unlock(&p->mu);
+        if (ready) return 1;
+        if (g_preempt) return 0;
+        if (pump_pending()) {
+            g_preempt = 1;
+            player_stop(p);
+            return 0;
+        }
+        struct timespec ts = {0, 2000000};
+        nanosleep(&ts, NULL);
+    }
+}
+
+static void player_flush(Player* p)
+{
+    if (!p->active || !p->fill) return;
+    int idx = p->cur;
+    if (!player_wait_slot(p, idx)) return;
+    AudioQueueBufferRef b = p->buf[idx];
+    b->mAudioDataByteSize = (UInt32)(p->fill * 2);
+    pthread_mutex_lock(&p->mu);
+    p->done[idx] = 0;
+    pthread_mutex_unlock(&p->mu);
+    if (AudioQueueEnqueueBuffer(p->q, b, 0, NULL) != noErr) {
+        pthread_mutex_lock(&p->mu);
+        p->done[idx] = 1;
+        pthread_mutex_unlock(&p->mu);
+        p->fill = 0;
+        return;
+    }
+    p->fill = 0;
+    p->cur = (idx + 1) % PL_BUF;
+    player_wait_slot(p, p->cur);
+}
+
+static void player_stop(Player* p)
+{
+    if (!p->active) return;
+    AudioQueueStop(p->q, true);
+    AudioQueueReset(p->q);
+    pthread_mutex_lock(&p->mu);
+    for (int i = 0; i < PL_BUF; i++) p->done[i] = 1;
+    pthread_mutex_unlock(&p->mu);
+    p->fill = 0;
+    p->cur = 0;
+    if (AudioQueueStart(p->q, NULL) != noErr) p->active = 0;
+}
+
+static void player_write(Player* p, const int16_t* s, size_t n)
+{
+    while (n && p->active) {
+        if (g_preempt) return;
+        int idx = p->cur;
+        if (!player_wait_slot(p, idx)) return;
+        size_t room = p->cap - p->fill;
+        size_t take = n < room ? n : room;
+        memcpy((int16_t*)p->buf[idx]->mAudioData + p->fill, s, take * sizeof *s);
+        p->fill += take;
+        s += take;
+        n -= take;
+        if (p->fill == p->cap) player_flush(p);
+    }
+}
+
+static void player_close(Player* p)
+{
+    if (!p->active) return;
+    if (p->fill && !g_preempt) player_flush(p);
+    for (int i = 0; i < PL_BUF; i++) {
+        for (;;) {
+            pthread_mutex_lock(&p->mu);
+            int ready = p->done[i];
+            pthread_mutex_unlock(&p->mu);
+            if (ready) break;
+            struct timespec ts = {0, 2000000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    AudioQueueStop(p->q, true);
+    AudioQueueDispose(p->q, true);
+    p->q = NULL;
+    p->active = 0;
+    pthread_mutex_destroy(&p->mu);
+}
+
+static int player_is_open(const Player* p) { return p && p->active; }
+#else
+/* ALSA through dlopen so the binary carries no build-time dependency. */
+typedef struct _snd_pcm snd_pcm_t;
+#define PL_BUF 3
+typedef struct {
+    void* lib;
+    snd_pcm_t* pcm;
+    int (*snd_open)(snd_pcm_t**, const char*, int, int);
+    int (*snd_set_params)(snd_pcm_t*, int, int, unsigned, unsigned, int, unsigned);
+    long (*snd_writei)(snd_pcm_t*, const void*, unsigned long);
+    int (*snd_prepare)(snd_pcm_t*);
+    int (*snd_drop)(snd_pcm_t*);
+    int (*snd_drain)(snd_pcm_t*);
+    int (*snd_close)(snd_pcm_t*);
+    int16_t* mem;
+    size_t cap, fill;
+    int active;
+} Player;
+
+static int g_preempt;
+static int pump_pending(void);
+static void player_stop(Player* p);
+
+static int player_open(Player* p)
+{
+    memset(p, 0, sizeof *p);
+    p->lib = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!p->lib) p->lib = dlopen("libasound.so", RTLD_NOW | RTLD_LOCAL);
+    if (!p->lib) return 0;
+#define ALSA_SYM(field, name) p->field = (void*)dlsym(p->lib, name)
+    p->snd_open = (int(*)(snd_pcm_t**, const char*, int, int))(void*)dlsym(p->lib, "snd_pcm_open");
+    p->snd_set_params = (int(*)(snd_pcm_t*, int, int, unsigned, unsigned, int, unsigned))(void*)dlsym(p->lib, "snd_pcm_set_params");
+    p->snd_writei = (long(*)(snd_pcm_t*, const void*, unsigned long))(void*)dlsym(p->lib, "snd_pcm_writei");
+    p->snd_prepare = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_prepare");
+    p->snd_drop = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_drop");
+    p->snd_drain = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_drain");
+    p->snd_close = (int(*)(snd_pcm_t*))(void*)dlsym(p->lib, "snd_pcm_close");
+#undef ALSA_SYM
+    if (!p->snd_open || !p->snd_set_params || !p->snd_writei ||
+        !p->snd_prepare || !p->snd_drop || !p->snd_drain || !p->snd_close)
+        return 0;
+    if (p->snd_open(&p->pcm, "default", 0, 0) < 0) return 0;
+    /* S16_LE=2, RW_INTERLEAVED=3, mono=1, rate=SR, soft_resample=1, 50 ms latency */
+    if (p->snd_set_params(p->pcm, 2, 3, 1, SR, 1, 50000) < 0) {
+        p->snd_close(p->pcm);
+        p->pcm = NULL;
+        return 0;
+    }
+    p->cap = SR / 20;
+    p->mem = xmalloc(p->cap * sizeof *p->mem);
+    p->active = 1;
+    return 1;
+}
+
+static void player_stop(Player* p)
+{
+    if (!p->active || !p->pcm) return;
+    p->snd_drop(p->pcm);
+    p->snd_prepare(p->pcm);
+    p->fill = 0;
+}
+
+static void player_flush(Player* p)
+{
+    if (!p->active || !p->fill) return;
+    size_t off = 0;
+    while (off < p->fill) {
+        if (g_preempt) return;
+        if (pump_pending()) {
+            g_preempt = 1;
+            player_stop(p);
+            return;
+        }
+        long w = p->snd_writei(p->pcm, p->mem + off, (unsigned long)(p->fill - off));
+        if (w < 0) {
+            if (w == -EAGAIN) {
+                struct timespec ts = {0, 1000000};
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            if (w == -EPIPE || w == -ESTRPIPE) {
+                p->snd_prepare(p->pcm);
+                continue;
+            }
+            break;
+        }
+        if (w == 0) break;
+        off += (size_t)w;
+    }
+    p->fill = 0;
+}
+
+static void player_write(Player* p, const int16_t* s, size_t n)
+{
+    while (n) {
+        if (g_preempt) return;
+        size_t room = p->cap - p->fill;
+        size_t take = n < room ? n : room;
+        memcpy(p->mem + p->fill, s, take * sizeof *s);
+        p->fill += take;
+        s += take;
+        n -= take;
+        if (p->fill == p->cap) player_flush(p);
+    }
+}
+
+static void player_close(Player* p)
+{
+    if (!p->active) return;
+    if (p->fill && !g_preempt) player_flush(p);
+    if (!g_preempt) p->snd_drain(p->pcm);
+    p->snd_drop(p->pcm);
+    p->snd_close(p->pcm);
+    dlclose(p->lib);
+    free(p->mem);
+    memset(p, 0, sizeof *p);
+}
+
+static int player_is_open(const Player* p) { return p && p->active; }
+#endif
+#endif
+
 /* ============================== model ============================== */
 typedef struct {
     Eng* engine;
@@ -456,11 +881,17 @@ static void model_open(Model* m)
 /* Snapshot the selected speaker for the next utterance. */
 static int model_set_voice(Model* m, const char* name)
 {
+#ifdef _WIN32
     wchar_t path[MAX_PATH];
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, MAX_PATH - 4))
         return 0;
     wcscat(path, L".bin");
     FILE* f = _wfopen(path, L"rb");
+#else
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s.bin", name) >= (int)sizeof path) return 0;
+    FILE* f = fopen(path, "rb");
+#endif
     if (!f) return 0;
     size_t want = sizeof m->voice;
     float data[224];
@@ -622,7 +1053,8 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
         int body = n - i < commit + halo ? n - i : commit + halo;
         long frames = 0;
         double ts = now_s();
-        samples += model_step(m, ids + i, commit, body - commit, wav, ply && ply->hwo ? ply : NULL, &frames);
+        samples += model_step(m, ids + i, commit, body - commit, wav,
+                              player_is_open(ply) ? ply : NULL, &frames);
         if (!quiet && !steps)
             fprintf(stderr, "[first] %.2f ms to PCM\n", (ts - utterance + m->inference) * 1000);
         if (!quiet)
@@ -632,7 +1064,7 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
         steps++;
         if (g_preempt) break;            /* @stop landed while the driver was draining */
     }
-    if (ply && ply->hwo && !g_preempt) player_flush(ply);
+    if (player_is_open(ply) && !g_preempt) player_flush(ply);
     if (!quiet) fprintf(stderr, "[inference] %.2f ms\n", m->inference * 1000);
     if (!is_ipa) free(ipa);
     if (steps_out) *steps_out = steps;
@@ -642,6 +1074,7 @@ static size_t say(Model* m, Wav* wav, Player* ply, const char* text, int is_ipa,
 /* every *.bin next to the exe is a voice */
 static void list_voices(void)
 {
+#ifdef _WIN32
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(L"*.bin", &fd);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -657,6 +1090,22 @@ static void list_voices(void)
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     fprintf(stderr, "\n");
+#else
+    DIR* d = opendir(".");
+    if (!d) return;
+    fprintf(stderr, "[voices]");
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (l <= 4 || strcmp(e->d_name + l - 4, ".bin")) continue;
+        struct stat st;
+        if (stat(e->d_name, &st) || !S_ISREG(st.st_mode) || st.st_size != 224 * (long)sizeof(float))
+            continue;
+        fprintf(stderr, " %.*s", (int)(l - 4), e->d_name);
+    }
+    closedir(d);
+    fprintf(stderr, "\n");
+#endif
 }
 
 /* a line starting with '@' is a control command, not something to say */
@@ -712,7 +1161,7 @@ static int client_poll(SOCKET c, int* closed)
     FD_ZERO(&r);
     FD_SET(c, &r);
     struct timeval tv = {0, 0};
-    if (select(0, &r, NULL, NULL, &tv) <= 0) return 0;   /* nothing yet */
+    if (select((int)c + 1, &r, NULL, NULL, &tv) <= 0) return 0;   /* nothing yet */
     char peek[256];
     int n = recv(c, peek, sizeof peek - 1, MSG_PEEK);
     if (n <= 0) {
@@ -758,7 +1207,7 @@ static int pump_pending(void)
         FD_ZERO(&r);
         FD_SET(g_ls, &r);
         struct timeval tv = {0, 0};
-        if (select(0, &r, NULL, NULL, &tv) <= 0) return 0;
+        if (select((int)g_ls + 1, &r, NULL, NULL, &tv) <= 0) return 0;
         SOCKET c = accept(g_ls, NULL, NULL);
         if (c == INVALID_SOCKET) return 0;
         int closed = 0;
@@ -876,17 +1325,28 @@ static int read_line(SOCKET c, char* out, size_t cap)
    just waits in the backlog instead of getting ECONNREFUSED */
 static SOCKET listen_local(int port)
 {
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) die("WSAStartup failed");
+#endif
     SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls == INVALID_SOCKET) die("socket() failed");
+#ifndef _WIN32
+    int yes = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+#endif
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);      /* loopback only, not exposed */
     a.sin_port = htons((unsigned short)port);
+#ifdef _WIN32
     if (bind(ls, (struct sockaddr*)&a, sizeof a) == SOCKET_ERROR) die("bind failed (port busy?)");
     if (listen(ls, SOMAXCONN) == SOCKET_ERROR) die("listen failed");
+#else
+    if (bind(ls, (struct sockaddr*)&a, sizeof a) < 0) die("bind failed (port busy?)");
+    if (listen(ls, SOMAXCONN) < 0) die("listen failed");
+#endif
     fprintf(stderr, "[serve] tcp 127.0.0.1:%d  -- send one sentence per line\n", port);
     fflush(stderr);
     return ls;
@@ -982,6 +1442,7 @@ static char* read_stdin(void)
  * ("həlˈoʊ" becomes '?'). Re-read the real command line and hand out UTF-8. */
 static char** utf8_argv(int* argc)
 {
+#ifdef _WIN32
     int n = 0;
     wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &n);
     if (!w || n < 1) return NULL;
@@ -994,6 +1455,10 @@ static char** utf8_argv(int* argc)
     LocalFree(w);
     *argc = n;
     return a;
+#else
+    (void)argc;
+    return NULL;                       /* POSIX argv is already UTF-8 */
+#endif
 }
 
 /* Preheat resident sessions only. */
@@ -1054,9 +1519,9 @@ int main(int argc, char** argv)
         else if (!strcmp(a, "--serve")) port = parse_number(argument(argc, argv, &i), 1, 65535);
         else if (!strcmp(a, "--token")) token = argument(argc, argv, &i);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            printf("usage: chotu_tts.exe \"text to say\" [-o out.wav] [-v af_heart] [--ipa] [-p] [-q]\n"
-                   "       chotu_tts.exe -i                  one utterance per stdin line\n"
-                   "       chotu_tts.exe --serve PORT        resident, speak every line sent\n"
+            printf("usage: chotu_tts \"text to say\" [-o out.wav] [-v af_heart] [--ipa] [-p] [-q]\n"
+                   "       chotu_tts -i                  one utterance per stdin line\n"
+                   "       chotu_tts --serve PORT        resident, speak every line sent\n"
                    "\n"
                    "  -o,--out FILE   24 kHz mono WAV (default out.wav, optional for resident playback and --serve)\n"
                    "  --chunk N       commit 1..128 phonemes (32)\n"
@@ -1086,9 +1551,10 @@ int main(int argc, char** argv)
         if (!text) text = owned = read_stdin();
         if (!*text) die("empty input");
     }
-    wchar_t wav_path[MAX_PATH];
+    path_char wav_path[PATH_BUF];
     enter_runtime_dir(out, wav_path);
     vocab_load("vocab.json");
+    if (!is_ipa) espeak_load();
     int64_t* ids = xmalloc(MAX_PHON * sizeof *ids);
 
     Model m;

@@ -1,5 +1,6 @@
 """Compare the C engine with the offline ORT reference at identical boundaries."""
 import json
+import os
 import subprocess
 import sys
 
@@ -9,6 +10,8 @@ import onnxruntime as ort
 from test_cli import IPA, ROOT
 from check_dump import parse_plan
 
+ENGINE_TEST = ROOT / ('engine_test.exe' if os.name == 'nt' else 'engine_test')
+
 
 def kernels():
     fixture = ROOT / 'tools/_ref.npz'
@@ -16,7 +19,7 @@ def kernels():
         raise SystemExit('fixtures missing. Run: python tools/onnx2c.py --fixtures')
     values, nodes = parse_plan(ROOT / 'src/model_plan.c')
     with np.load(fixture) as reference, subprocess.Popen(
-            [ROOT / 'engine_test.exe', 'kernels'], cwd=ROOT, stdin=subprocess.PIPE) as worker:
+            [ENGINE_TEST, 'kernels'], cwd=ROOT, stdin=subprocess.PIPE) as worker:
         for _, ids in nodes:
             for idx in ids:
                 if idx >= 0:
@@ -63,7 +66,7 @@ def main():
     strict = '--strict' in sys.argv
     differences = 0
     cases = [('af_heart', 32, 32), ('am_adam', 8, 32), ('bf_emma', 64, 64)]
-    with subprocess.Popen([ROOT / 'engine_test.exe', 'stream'], cwd=ROOT,
+    with subprocess.Popen([ENGINE_TEST, 'stream'], cwd=ROOT,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
         for voice, first, chunk in cases:
             ids = np.array([vocab[c] for c in IPA * 2 if c in vocab], dtype=np.int64)

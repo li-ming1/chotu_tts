@@ -1,6 +1,6 @@
 # chotu_tts
 
-Local English text-to-speech for Windows x64. A C11 engine runs Chotu-TTS v0.3 on the CPU, speaking while it synthesizes or writing 24 kHz 16-bit mono WAV files. Eight voices. No Python, no ONNX Runtime and no cloud service at runtime.
+Local English text-to-speech for Windows x64, with macOS and Linux source support. A C11 engine runs Chotu-TTS v0.3 on the CPU, speaking while it synthesizes or writing 24 kHz 16-bit mono WAV files. Eight voices. No Python, no ONNX Runtime and no cloud service at runtime.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 | Play, export WAV, drive it from your own program | `chotu-tts-win-x64.zip` | `chotu-tts-win-x64/chotu_tts.exe` |
 | Build from source | this repository | `.\build.bat` |
 
-Download either archive from the [latest release](https://github.com/li-ming1/chotu_tts/releases/latest). Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
+Download either archive from the [latest release](https://github.com/li-ming1/chotu_tts/releases/latest). These archives and the Agent skill are for Windows x64; macOS and Linux build from source. Both ZIPs carry the runner, weights, vocabulary, all eight voices and the licenses. Pick one. Plain English needs eSpeak NG installed separately: the first install downloads about 9 MB from PyPI and verifies its SHA-256, and works offline afterwards. The examples below use PowerShell.
 
 ## Start here
 
@@ -37,7 +37,7 @@ Measured on a laptop with no GPU, not boosting: one core near its 1.7 GHz base c
 | Startup | under 10 ms |
 | Output | 24 kHz, 16-bit mono |
 
-A 21 second utterance renders in 1.2 seconds of CPU time and a six second sentence in 0.4 seconds. A core that boosts above base clock goes proportionally faster. The runner uses AVX2 when the CPU has it and falls back to scalar code, so an older machine still works and only runs slower. Every run prints its own `[startup]`, `[first]` and `[RTF]` numbers, so you can check these claims on your own hardware.
+A 21 second utterance renders in 1.2 seconds of CPU time and a six second sentence in 0.4 seconds. A core that boosts above base clock goes proportionally faster. The runner uses AVX2 on x86, NEON on ARM, and falls back to portable scalar code, so an older machine still works and only runs slower. Every run prints its own `[startup]`, `[first]` and `[RTF]` numbers, so you can check these claims on your own hardware.
 
 Upstream reports up to 125x real time for the same weights on its own hardware. That machine boosts far past 1.7 GHz, and this runner widens the int8 weights to int16 pairs, so each frame streams twice the bytes it would with a true int8 kernel. The AVX2 kernels are 6.6x faster than the scalar fallback on identical input, so the speed that is there has been taken.
 
@@ -98,7 +98,17 @@ Your own client can feed it with `.\chotu_tts.exe --serve 7788 -p`, which takes 
 
 ## Build from source
 
-Run `.\build.bat` in the repository root. The script prefers MinGW-w64 GCC and also works from a configured MSVC x64 developer prompt. The repository ships `src/model_plan.c` together with `model.weights`, so the command line examples above work right after building. You can also try the skill from the source tree with `.\tools\say.ps1 -Setup` and `.\tools\say.ps1 'Hello.'`.
+Run `.\build.bat` in the repository root. The script prefers MinGW-w64 GCC and also works from a configured MSVC x64 developer prompt. The repository ships `src/model_plan.c` together with `model.weights`, so the command line examples above work right after building. You can also try the skill from the source tree with `.\tools\say.ps1 -Setup` and `.\tools\say.ps1 'Hello.'`. The PowerShell skill is Windows-only.
+
+### macOS and Linux
+
+Run `./build.sh` in the repository root. It builds `./chotu_tts` with a C11 compiler, `-lpthread`, `-lm`, and on Linux `-ldl`; macOS also links AudioToolbox for playback. Install eSpeak NG for plain English (`brew install espeak-ng` on macOS, `sudo apt-get install espeak-ng` on Debian/Ubuntu), or pass `--ipa` to skip it. Python 3.10+ is only needed for the tests. `./build.sh engine_test` builds the optional numerical test binary.
+
+```sh
+./build.sh
+./chotu_tts 'Hello, how are you?' -p -o hello.wav
+python3 -m unittest tools.test_cli tools.test_real_usage
+```
 
 Development, regression and release steps are in [development and packaging (Chinese)](docs/DEVELOPMENT.md). Agents working in this repository should read [AGENTS.md (Chinese)](AGENTS.md) first.
 

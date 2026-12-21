@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -22,6 +23,7 @@ def check_sums(folder):
     return expected == actual and len(expected) == len(lines)
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'Windows release packages')
 class Release(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='chotu release ')

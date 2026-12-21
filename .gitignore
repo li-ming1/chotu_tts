@@ -5,6 +5,8 @@
 *.exe
 *.obj
 *.o
+/chotu_tts
+/engine_test
 
 # generated audio
 *.wav
